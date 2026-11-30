@@ -28,6 +28,7 @@ class Visio (Browsing):
         )
 
     def dualScreenLayout(self, checkInterval=1):
+        self.slideSelector = self.driver.execute_script("return window.meeting.slideSelector;")
         super().dualScreenLayout()
 
         thread = getattr(self, "_unpinSlideThread", None)

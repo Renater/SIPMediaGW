@@ -158,7 +158,7 @@ class Browsing:
         pass
 
     def dualScreenLayout(self):
-        self.slideSelector = self.driver.execute_script("return window.meeting.slideSelector;")
+        pass
 
     def manageLayout(self):
         if os.getenv("DUAL_SCREEN_LAYOUT") == "true":
