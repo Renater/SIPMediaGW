@@ -7,6 +7,8 @@ class EduMeet extends UIHelper {
         this.lang = lang;
         this.token = token;
         this.joined = false;
+        this.dualScreenOn = String(dualScreenOn).toLowerCase() == 'true';
+        this.slideSelector = "video[data-edumeet-slide='true']";
     }
 
     async join() {
@@ -30,70 +32,126 @@ class EduMeet extends UIHelper {
             }
             this.blockerFocus();
             this.joined = true;
+            this._startSlideTracker();
             console.log('[✓] Joined the meeting');
         } catch (error) {
             console.error('[✗] Prejoin process failed:', error);
         }
     }
 
+    // Detection of the shared-presentation video, in two levels:
+    // 1. NAME: every tile (video or avatar) shows the participant
+    //    name in a stable MUI chip (.MuiChip-label, same family as
+    //    .MuiBadge-badge). When someone shares with the camera on,
+    //    the name appears on two tiles (share tile + camera tile).
+    // 2. SIZE FALLBACK: if the name appears only once — the sharer's
+    //    avatar tile is not rendered while they share with the camera
+    //    off — capture when the largest video's long
+    //    edge is >= 500px
+    _findShareVideo() {
+        const nameMatches = (a, b) => {
+            if (!a || !b) return false;
+            if (a === b) return true;
+            for (const t of [a, b]) {
+                if (t.endsWith('…') || t.endsWith('...')) {
+                    const base = t.replace(/[.…]+$/, '').trim();
+                    const other = (t === a) ? b : a;
+                    if (base.length >= 4 && other.startsWith(base)) return true;
+                }
+            }
+            return false;
+        };
+
+        const tileName = (video) => {
+            let el = video.parentElement;
+            for (let k = 0; k < 6 && el; k++) {
+                const chip = el.querySelector('.MuiChip-label');
+                if (chip) return chip.textContent.trim();
+                el = el.parentElement;
+            }
+            return null;
+        };
+
+        // Self-exclusion: the tile labeled with our own display name is our
+        // camera — never a shared presentation (matters when our webcam is
+        // high-res, e.g. a simulated 1280x720+ source). edumeet prefixes our
+        // own name chip with "(Me) " (localized), so match either the raw
+        // display name or the "(Me) " prefixed form.
+        const isSelf = (name) =>
+            !!name && (nameMatches(name, this.displayName)
+                       || nameMatches(name.replace(/^\(Me\)\s*/i, ''), this.displayName));
+        const candidate = [...document.querySelectorAll('video')]
+            .filter(v => v.videoWidth > 0 && !isSelf(tileName(v)))
+            .sort((a, b) => (b.videoWidth * b.videoHeight) - (a.videoWidth * a.videoHeight))[0];
+        if (!candidate) return null;
+        const name = tileName(candidate);
+        if (name) {
+            const count = [...document.querySelectorAll('.MuiChip-label')]
+                .filter(c => nameMatches(name, c.textContent.trim())).length;
+            if (count >= 2) return candidate;
+        }
+        if (Math.max(candidate.videoWidth, candidate.videoHeight) >= 500) return candidate;
+        return null;
+    }
+
+    // The native separator between the presentation area and the filmstrip
+    // (aria-valuemin=19, aria-valuemax~87, default 76). Keyboard controllable.
+    _findSlideSeparator() {
+        return document.querySelector('[role="separator"][aria-label="Resize video areas"]')
+            || document.querySelector('div[role="separator"][tabindex="0"]');
+    }
+
+    // Observed separator state: true = large share (value >= 71), false = small
+    // (value <= 70), null = separator not present (not in a meeting yet).
+    slidePinState() {
+        const sep = this._findSlideSeparator();
+        if (!sep) return null;
+        const v = parseInt(sep.getAttribute('aria-valuenow'), 10);
+        return Number.isFinite(v) ? v >= 71 : null;
+    }
+
+    // Set the separator to the extreme for `key` (Home = min/small share,
+    // End = max/large share) and report the resulting state.
+    _setSlideSeparator(key) {
+        const sep = this._findSlideSeparator();
+        if (!sep) return Promise.resolve({ ok: false, pinned: null });
+        sep.focus();
+        const ev = (type) => new KeyboardEvent(type, {
+            key: key, code: key, keyCode: key === 'Home' ? 36 : 35, which: key === 'Home' ? 36 : 35,
+            bubbles: true, cancelable: true
+        });
+        sep.dispatchEvent(ev('keydown'));
+        sep.dispatchEvent(ev('keyup'));
+        // React updates aria-valuenow asynchronously — read after a short wait.
+        return new Promise(resolve => setTimeout(() => {
+            const pinned = this.slidePinState();
+            resolve({
+                ok: pinned !== null && (key === 'Home' ? pinned === false : pinned === true),
+                pinned: pinned
+            });
+        }, 300));
+    }
+
+    // "pinned" = share shown large (dual-screen off). Returns Promise<{ok, pinned}>.
+    pinSlide() { return this._setSlideSeparator('End'); }
+
+    // unpin = share shown small at the left (dual-screen on).
+    unpinSlide() { return this._setSlideSeparator('Home'); }
+
     async slideShot() {
         try {
-            // Detection in two levels:
-            // 1. NAME: every tile (video or avatar) shows the participant
-            //    name in a stable MUI chip (.MuiChip-label, same family as
-            //    .MuiBadge-badge). When someone shares with the camera on,
-            //    the name appears on two tiles (share tile + camera tile).
-            // 2. SIZE FALLBACK: if the name appears only once — the sharer's
-            //    avatar tile is not rendered while they share with the camera
-            //    off — capture when the largest video's long
-            //    edge is >= 500px
-            const nameMatches = (a, b) => {
-                if (!a || !b) return false;
-                if (a === b) return true;
-                for (const t of [a, b]) {
-                    if (t.endsWith('…') || t.endsWith('...')) {
-                        const base = t.replace(/[.…]+$/, '').trim();
-                        const other = (t === a) ? b : a;
-                        if (base.length >= 4 && other.startsWith(base)) return true;
-                    }
-                }
-                return false;
-            };
-
-            const tileName = (video) => {
-                let el = video.parentElement;
-                for (let k = 0; k < 6 && el; k++) {
-                    const chip = el.querySelector('.MuiChip-label');
-                    if (chip) return chip.textContent.trim();
-                    el = el.parentElement;
-                }
-                return null;
-            };
-
-            const findShareVideo = () => {
-                const candidate = [...document.querySelectorAll('video')]
-                    .filter(v => v.videoWidth > 0)
-                    .sort((a, b) => (b.videoWidth * b.videoHeight) - (a.videoWidth * a.videoHeight))[0];
-                if (!candidate) return null;
-                const name = tileName(candidate);
-                if (name) {
-                    const count = [...document.querySelectorAll('.MuiChip-label')]
-                        .filter(c => nameMatches(name, c.textContent.trim())).length;
-                    if (count >= 2) return candidate;
-                }
-                if (Math.max(candidate.videoWidth, candidate.videoHeight) >= 500) return candidate;
-                return null;
-            };
-
+            // Fast path: the slide tracker (running after join) marks the
+            // share video with data-edumeet-slide. Fallback: full detection
+            // (covers the <1s tracker lag and non-dual-screen sessions).
             const wait = ms => new Promise(res => setTimeout(res, ms));
-            let video = findShareVideo();
+            let video = document.querySelector(this.slideSelector) || this._findShareVideo();
             const maxWait = 2000;
             const step = 100;
             let waited = 0;
             while (!video && waited < maxWait) {
                 await wait(step);
                 waited += step;
-                video = findShareVideo();
+                video = document.querySelector(this.slideSelector) || this._findShareVideo();
             }
             if (!video) {
                 return null;
@@ -187,6 +245,9 @@ class EduMeet extends UIHelper {
             this._clickAria(['hand', 'main']);
         } else if (key == '5') {
             this._clickAria(['participants']);
+        } else if (key == '6') {
+            this.dualScreenOn = !this.dualScreenOn;
+            console.log('[~] dualScreenOn: ' + this.dualScreenOn);
         } else if (key == 's' || key == 'q') {
             this._clickAria(['sharing', 'partage']);
         } else {
@@ -208,7 +269,55 @@ class EduMeet extends UIHelper {
         return this.joined && !this._findAriaButton(['LEAVE', 'QUITTER']);
     }
 
+    // Keeps the data-edumeet-slide marker in sync with the shared-presentation
+    // video, so the shared SlideStreamer (fixed selector) can start/stop.
+    _startSlideTracker() {
+        const sync = () => {
+            const share = this._findShareVideo();
+            const marked = document.querySelector(this.slideSelector);
+            let changed = false;
+            if (share) {
+                if (marked !== share) {
+                    if (marked) marked.removeAttribute('data-edumeet-slide');
+                    share.setAttribute('data-edumeet-slide', 'true');
+                    changed = true;
+                }
+            } else if (marked) {
+                // Sticky: the detection fails when the share is pinned small and
+                // the sharer's camera is off (name x1, long edge < 500). Keep the
+                // marker while the stream is alive; remove it only when the
+                // element is gone from the DOM or its stream stopped.
+                if (!marked.isConnected || !marked.videoWidth) {
+                    marked.removeAttribute('data-edumeet-slide');
+                    changed = true;
+                }
+            }
+            if (changed && window.meeting && window.meeting.slideStreamer) {
+                window.meeting.slideStreamer.checkState();
+            }
+        };
+        this._slideSync = sync;
+        this._stopSlideTracker();
+        this._slideTrackerObserver = new MutationObserver(sync);
+        this._slideTrackerObserver.observe(document.body, { childList: true, subtree: true });
+        this._slideTrackerInterval = setInterval(sync, 1000);
+        sync();
+    }
+
+    _stopSlideTracker() {
+        if (this._slideTrackerObserver) {
+            this._slideTrackerObserver.disconnect();
+            this._slideTrackerObserver = null;
+        }
+        if (this._slideTrackerInterval) {
+            clearInterval(this._slideTrackerInterval);
+            this._slideTrackerInterval = null;
+        }
+        this._slideSync = null;
+    }
+
     async leave() {
+        this._stopSlideTracker();
         try {
             const deadline = Date.now() + 20000;
             while (Date.now() < deadline) {
