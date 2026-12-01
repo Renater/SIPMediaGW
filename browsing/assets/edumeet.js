@@ -265,6 +265,84 @@ class EduMeet extends UIHelper {
         return Number.isNaN(n) ? null : n;
     }
 
+    // The UI's own state, for the control panel. Never throws — a missing
+    // control reads as its neutral state, so the command can be issued
+    // before the join as well.
+    uiState() {
+        return {
+            media: this.mediaState(),
+            panels: this.panelState(),
+            screenShare: this.screenShareState(),
+            dualScreen: this.dualScreenOn,
+            reactions: false // no reaction UI: the panel hides its emoji row
+        };
+    }
+
+    // The toolbar Fabs carry their state in localized (EN/FR) aria-labels,
+    // in the MuiFab-primary class, or in the icon. The audio/video labels
+    // name the action a press would perform, so the "Mute audio" Fab is the
+    // mic ON.
+    _normalizeLabel(label) {
+        return (label || '').trim()
+            .replace(/[\u2019\u02BC]/g, "'").toUpperCase();
+    }
+
+    // Find a toolbar Fab by its known localized labels (both states).
+    _fabWithLabels(labels) {
+        return [...document.querySelectorAll('button')].find(b =>
+            labels.includes(this._normalizeLabel(b.getAttribute('aria-label'))));
+    }
+
+    mediaState() {
+        const MIC_ON = ["MUTE AUDIO", "DÉSACTIVER L'AUDIO"];
+        const CAM_ON = ["STOP VIDEO", "ARRÊTER LA VIDÉO"];
+        const mic = this._fabWithLabels(MIC_ON.concat(["UNMUTE AUDIO", "RÉACTIVER L'AUDIO"]));
+        const cam = this._fabWithLabels(CAM_ON.concat(["START VIDEO", "DÉMARRER LA VIDÉO"]));
+        if (!mic && !cam) return null; // not in the meeting yet
+        return {
+            microphone: !!mic && MIC_ON.includes(
+                this._normalizeLabel(mic.getAttribute('aria-label'))),
+            camera: !!cam && CAM_ON.includes(
+                this._normalizeLabel(cam.getAttribute('aria-label'))),
+            canPublishMicrophone: null,
+            canPublishCamera: null
+        };
+    }
+
+    panelState() {
+        // The chat/participants toggle Fabs take the MuiFab-primary color
+        // class while their panel is open; their labels never change.
+        const isPrimary = (b) =>
+            !!b && (b.className || '').indexOf('MuiFab-primary') !== -1;
+        // HIDE variants included defensively: the state comes from the
+        // class, the label only locates the Fab.
+        const chat = this._fabWithLabels(
+            ["SHOW CHAT", "HIDE CHAT", "AFFICHER LE CHAT", "MASQUER LE CHAT"]);
+        const participants = this._fabWithLabels(["SHOW PARTICIPANTS", "HIDE PARTICIPANTS",
+            "AFFICHER LES PARTICIPANTS", "MASQUER LES PARTICIPANTS"]);
+        const hand = this._fabWithLabels(["RAISE HAND", "LEVER LA MAIN"]);
+        return {
+            chat: isPrimary(chat),
+            participants: isPrimary(participants),
+            handRaised: this._handRaised(hand)
+        };
+    }
+
+    // The raise-hand Fab keeps its label in both states; only its icon
+    // toggles. An unknown icon (bundle change) degrades to "not raised".
+    _handRaised(hand) {
+        if (!hand) return false;
+        const icon = hand.querySelector('svg path');
+        if (!icon) return false;
+        return (icon.getAttribute('d') || '').indexOf('M13 24c-3.26') === 0;
+    }
+
+    // A screen being shared, by anyone — what slideShot captures.
+    screenShareState() {
+        return document.querySelector(this.slideSelector) !== null
+            || this._findShareVideo() !== null;
+    }
+
     hasLeft() {
         return this.joined && !this._findAriaButton(['LEAVE', 'QUITTER']);
     }
