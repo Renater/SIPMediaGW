@@ -11,16 +11,45 @@ class EduMeet extends UIHelper {
         this.slideSelector = "video[data-edumeet-slide='true']";
     }
 
+    // Since 4.2-20261118 eduMEET marks its controls and videos with data-edumeet-* attributes
+    // (docs/browser-automation.md of edumeet-client). They do not depend on the language of the
+    // page. Older clients are driven by their English and French labels.
+    _control(name) {
+        return document.querySelector(`[data-edumeet-control="${name}"]`);
+    }
+
+    // True or false from data-edumeet-on, null on a client without it.
+    _isOn(name) {
+        const el = this._control(name);
+        if (!el || !el.hasAttribute('data-edumeet-on')) return null;
+        return el.getAttribute('data-edumeet-on') === 'true';
+    }
+
+    _pageState() {
+        return document.documentElement.getAttribute('data-edumeet-state');
+    }
+
+    _leaveButton() {
+        return this._control('leave') || this._findAriaButton(['LEAVE', 'QUITTER']);
+    }
+
+    _inMeeting() {
+        const state = this._pageState();
+        return state !== null ? state === 'joined' : !!this._leaveButton();
+    }
+
     async join() {
         try {
             console.log('[INFO] Waiting for display name input...');
             let nameInput;
             try {
-                nameInput = await this.waitForElement("input[type='text']", { visible: true });
+                nameInput = await this.waitForElement(
+                    "[data-edumeet-control='name'], input[type='text']", { visible: true });
             } catch (e) {
                 console.error('[✗] Name field not found:', e);
                 return;
             }
+            nameInput = this._control('name') || nameInput;
             const nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
             nativeInputValueSetter.call(nameInput, this.displayName);
             nameInput.dispatchEvent(new Event('input', { bubbles: true }));
@@ -39,7 +68,8 @@ class EduMeet extends UIHelper {
         }
     }
 
-    // Detection of the shared-presentation video, in two levels:
+    // The shared-presentation video: marked as such by eduMEET, one of the others first. On an
+    // older client it is detected in two levels:
     // 1. NAME: every tile (video or avatar) shows the participant
     //    name in a stable MUI chip (.MuiChip-label, same family as
     //    .MuiBadge-badge). When someone shares with the camera on,
@@ -49,6 +79,11 @@ class EduMeet extends UIHelper {
     //    off — capture when the largest video's long
     //    edge is >= 500px
     _findShareVideo() {
+        if (document.querySelector('video[data-edumeet-video]')) {
+            const shares = [...document.querySelectorAll('video[data-edumeet-video="screen"]')]
+                .filter(v => v.videoWidth > 0);
+            return shares.find(v => v.hasAttribute('data-edumeet-video-id')) || shares[0] || null;
+        }
         const nameMatches = (a, b) => {
             if (!a || !b) return false;
             if (a === b) return true;
@@ -199,10 +234,10 @@ class EduMeet extends UIHelper {
     async _clickJoinUntilInMeeting(timeout) {
         const deadline = Date.now() + timeout;
         while (Date.now() < deadline) {
-            if (this._findAriaButton(['LEAVE', 'QUITTER'])) {
+            if (this._inMeeting()) {
                 return true;
             }
-            const joinButton = [...document.querySelectorAll('button')]
+            const joinButton = this._control('join') || [...document.querySelectorAll('button')]
                 .find(b => (b.innerText || b.textContent || '').trim().toUpperCase().includes('JOIN'));
             if (joinButton) {
                 joinButton.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
@@ -210,7 +245,7 @@ class EduMeet extends UIHelper {
             }
             await new Promise(res => setTimeout(res, 2000));
         }
-        return !!this._findAriaButton(['LEAVE', 'QUITTER']);
+        return this._inMeeting();
     }
 
     // Match a button by its aria-label against a list of localized labels
@@ -218,6 +253,14 @@ class EduMeet extends UIHelper {
     _findAriaButton(labels) {
         return [...document.querySelectorAll('button')].find(b =>
             labels.includes((b.getAttribute('aria-label') || '').trim().toUpperCase()));
+    }
+
+    _press(name, labels) {
+        const control = this._control(name);
+        if (!control) return this._clickAria(labels);
+        control.click();
+        console.log('[✓] Toggled: ' + name);
+        return true;
     }
 
     _clickAria(labels) {
@@ -236,26 +279,33 @@ class EduMeet extends UIHelper {
 
     interact(key) {
         if (key == '1') {
-            this._clickAria(['audio']);
+            this._press('mic', ['audio']);
         } else if (key == '2') {
-            this._clickAria(['video', 'vidéo']);
+            this._press('webcam', ['video', 'vidéo']);
         } else if (key == '3' || key == 'c') {
-            this._clickAria(['chat']);
+            this._press('chat', ['chat']);
         } else if (key == '4') {
-            this._clickAria(['hand', 'main']);
+            this._press('raisehand', ['hand', 'main']);
         } else if (key == '5') {
-            this._clickAria(['participants']);
+            this._press('participants', ['participants']);
         } else if (key == '6') {
             this.dualScreenOn = !this.dualScreenOn;
             console.log('[~] dualScreenOn: ' + this.dualScreenOn);
         } else if (key == 's' || key == 'q') {
-            this._clickAria(['sharing', 'partage']);
+            // A repeated s or q changes nothing. Without a state it toggles.
+            if (this._isOn('screenshare') !== (key == 's')) {
+                this._press('screenshare', ['sharing', 'partage']);
+            }
         } else {
             console.warn('[!] Unknown DTMF key: ' + key);
         }
     }
 
     getParticipantNum() {
+        const control = this._control('participants');
+        if (control && control.hasAttribute('data-edumeet-count')) {
+            return parseInt(control.getAttribute('data-edumeet-count'), 10);
+        }
         const btn = this._findAriaButton(['SHOW PARTICIPANTS', 'HIDE PARTICIPANTS',
                                           'AFFICHER LES PARTICIPANTS', 'MASQUER LES PARTICIPANTS']);
         if (!btn) return null;
@@ -278,7 +328,7 @@ class EduMeet extends UIHelper {
         };
     }
 
-    // The toolbar Fabs carry their state in localized (EN/FR) aria-labels,
+    // Without the attributes, the toolbar Fabs carry their state in localized (EN/FR) aria-labels,
     // in the MuiFab-primary class, or in the icon. The audio/video labels
     // name the action a press would perform, so the "Mute audio" Fab is the
     // mic ON.
@@ -294,6 +344,17 @@ class EduMeet extends UIHelper {
     }
 
     mediaState() {
+        const microphone = this._isOn('mic');
+        const camera = this._isOn('webcam');
+        if (microphone !== null || camera !== null) {
+            if (!this._inMeeting()) return null;
+            return {
+                microphone: microphone === true,
+                camera: camera === true,
+                canPublishMicrophone: null,
+                canPublishCamera: null
+            };
+        }
         const MIC_ON = ["MUTE AUDIO", "DÉSACTIVER L'AUDIO"];
         const CAM_ON = ["STOP VIDEO", "ARRÊTER LA VIDÉO"];
         const mic = this._fabWithLabels(MIC_ON.concat(["UNMUTE AUDIO", "RÉACTIVER L'AUDIO"]));
@@ -321,10 +382,11 @@ class EduMeet extends UIHelper {
         const participants = this._fabWithLabels(["SHOW PARTICIPANTS", "HIDE PARTICIPANTS",
             "AFFICHER LES PARTICIPANTS", "MASQUER LES PARTICIPANTS"]);
         const hand = this._fabWithLabels(["RAISE HAND", "LEVER LA MAIN"]);
+        const state = (name, legacy) => this._isOn(name) ?? legacy;
         return {
-            chat: isPrimary(chat),
-            participants: isPrimary(participants),
-            handRaised: this._handRaised(hand)
+            chat: state('chat', isPrimary(chat)),
+            participants: state('participants', isPrimary(participants)),
+            handRaised: state('raisehand', this._handRaised(hand))
         };
     }
 
@@ -344,7 +406,12 @@ class EduMeet extends UIHelper {
     }
 
     hasLeft() {
-        return this.joined && !this._findAriaButton(['LEAVE', 'QUITTER']);
+        if (!this.joined) return false;
+        const html = document.documentElement;
+        if (html.hasAttribute('data-edumeet-state')) {
+            return this._pageState() === 'left' || html.hasAttribute('data-edumeet-reason');
+        }
+        return !this._leaveButton();
     }
 
     // Keeps the data-edumeet-slide marker in sync with the shared-presentation
@@ -399,16 +466,17 @@ class EduMeet extends UIHelper {
         try {
             const deadline = Date.now() + 20000;
             while (Date.now() < deadline) {
-                if (!this._findAriaButton(['LEAVE', 'QUITTER'])) {
+                if (!this._inMeeting()) {
                     console.log('[✓] Left the meeting');
                     return;
                 }
                 // The confirm dialog is the one that holds a YES/OUI button.
                 // Other dialogs (e.g. settings) may be open at the same time,
                 // so scan all of them instead of taking the first match in the DOM.
-                const yes = [...document.querySelectorAll('.MuiDialog-root, [role="dialog"]')]
-                    .flatMap(d => [...d.querySelectorAll('button')])
-                    .find(b => ['YES', 'OUI'].includes((b.innerText || '').trim().toUpperCase()));
+                const yes = this._control('leave-confirm') ||
+                    [...document.querySelectorAll('.MuiDialog-root, [role="dialog"]')]
+                        .flatMap(d => [...d.querySelectorAll('button')])
+                        .find(b => ['YES', 'OUI'].includes((b.innerText || '').trim().toUpperCase()));
                 if (yes) {
                     yes.click();
                     console.log('[✓] Leave confirmed');
@@ -417,7 +485,7 @@ class EduMeet extends UIHelper {
                 // No confirm dialog yet: (re)click Leave. The click can be
                 // swallowed like the JOIN one, so retry while the button is
                 // still present.
-                const leaveBtn = this._findAriaButton(['LEAVE', 'QUITTER']);
+                const leaveBtn = this._leaveButton();
                 if (leaveBtn) {
                     leaveBtn.click();
                     console.log('[~] Leave clicked, waiting for the confirm dialog...');
@@ -432,22 +500,31 @@ class EduMeet extends UIHelper {
 
     async sendChat(message) {
         try {
-            const chatInputVisible = [...document.querySelectorAll("input[type='text']")]
+            const marked = !!this._control('chat');
+            const inputSelector = marked ? '[data-edumeet-control="chat-input"]' : "input[type='text']";
+            const chatInputVisible = [...document.querySelectorAll(inputSelector)]
                 .some(e => e.offsetParent !== null);
             if (!chatInputVisible) {
-                const chatBtn = this._findAriaButton(['SHOW CHAT', 'HIDE CHAT',
-                                                      'AFFICHER LE CHAT', 'MASQUER LE CHAT']);
+                const chatBtn = this._control('chat') ||
+                    this._findAriaButton(['SHOW CHAT', 'HIDE CHAT',
+                                          'AFFICHER LE CHAT', 'MASQUER LE CHAT']);
                 if (!chatBtn) {
                     console.warn('[!] Chat button not found');
                     return false;
                 }
                 chatBtn.click();
             }
-            const input = await this.waitForElement("input[type='text']", { visible: true }, 5000);
+            const input = await this.waitForElement(inputSelector, { visible: true }, 5000);
             const nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
             nativeInputValueSetter.call(input, message);
             input.dispatchEvent(new Event('input', { bubbles: true }));
-            const sendBtn = this._findAriaButton(['ENTER CHAT MESSAGE...', 'ENTRER UN MESSAGE']);
+            let sendBtn = this._findAriaButton(['ENTER CHAT MESSAGE...', 'ENTRER UN MESSAGE']);
+            if (marked) {
+                sendBtn = this._control('chat-send');
+                for (let i = 0; i < 40 && sendBtn && sendBtn.disabled; i++) {
+                    await new Promise(res => setTimeout(res, 50));
+                }
+            }
             if (!sendBtn) {
                 console.warn('[!] Chat send button not found');
                 return false;
