@@ -619,63 +619,36 @@ class TestGetIvrConfigMethod:
 class TestSendCommandMethod:
     """Tests de DockerGateway.sendCommand()"""
     
-    @patch('subprocess.Popen')
-    @patch('HTTPLauncher.DockerGateway.get_gw_info')
-    def test_send_command_send_key(self, mock_gw_info, mock_popen):
-        """Teste l'envoi d'une touche."""
-        mock_gw_info.return_value = {"Name": "my-gw-1"}
-        
-        mock_process = MagicMock()
-        mock_process.communicate.return_value = (b':0', b'')  # DISPLAY_WEB
-        mock_popen.return_value = mock_process
-        
-        gw = DockerGateway()
-        result = gw.sendCommand("my-gw", {"command": "sendKey", "param1": "1"})
-        
+    @pytest.mark.parametrize("command, value, keys", [
+        ("sendKey", "1", ["1"]), ("sendKey", 1, ["1"]), ("sendKey", "#", ["#"]), ("sendKey", "Enter", ["#"]),
+        ("sendKey", "*", ["*"]), ("sendKey", "Backspace", ["*"]), ("sendKey", "-", ["-"]),
+        ("sendString", "12#*-a", ["1", "2", "#", "*", "-", "a"]), ("sendString", 123, ["1", "2", "3"]),
+    ])
+    def test_keys_go_to_the_page(self, command, value, keys):
+        """Les touches sont envoyées au document de la page, dans l'ordre, pas à la fenêtre active."""
+        with patch('HTTPLauncher.DockerGateway.get_gw_info', return_value={"Name": "my-gw-1"}), \
+                patch('subprocess.Popen') as popen, \
+                patch.object(DockerGateway, 'executeInExistingChromeSession') as execute:
+            popen.return_value.communicate.return_value = (b'3', b'')
+            result = DockerGateway().sendCommand("my-gw", {"command": command, "param1": value})
         assert result["ack"] is True
-        assert result["received"]["command"] == "sendKey"
-        assert mock_popen.call_args_list[-1][0][0] == [
-            'docker', 'exec', 'my-gw-1', 'sh', '-c', 'DISPLAY=:0 xdotool key 1']
+        assert result["received"]["command"] == command
+        gw_id, script, sent = execute.call_args.args
+        assert gw_id == "3" and sent == keys
+        assert "document.dispatchEvent(new KeyboardEvent('keydown'" in script
+        assert popen.call_count == 1
 
-    @patch('subprocess.Popen')
-    @patch('HTTPLauncher.DockerGateway.get_gw_info')
-    def test_send_command_send_key_special(self, mock_gw_info, mock_popen):
-        """Teste l'envoi de caractères spéciaux."""
-        mock_gw_info.return_value = {"Name": "my-gw-1"}
-        
-        mock_process = MagicMock()
-        mock_process.communicate.return_value = (b':0', b'')
-        mock_popen.return_value = mock_process
-        
-        gw = DockerGateway()
-        
-        # Test # (numbersign)
-        result = gw.sendCommand("my-gw", {"command": "sendKey", "param1": "#"})
-        assert result["ack"] is True
-        assert mock_popen.call_args_list[-1][0][0][-1] == 'DISPLAY=:0 xdotool key numbersign'
-        
-        # Test * (asterisk)
-        result = gw.sendCommand("my-gw", {"command": "sendKey", "param1": "*"})
-        assert result["ack"] is True
-        assert mock_popen.call_args_list[-1][0][0][-1] == 'DISPLAY=:0 xdotool key asterisk'
-
-    @patch('subprocess.Popen')
-    @patch('HTTPLauncher.DockerGateway.get_gw_info')
-    def test_send_command_send_string(self, mock_gw_info, mock_popen):
-        """Teste l'envoi d'une chaîne."""
-        mock_gw_info.return_value = {"Name": "my-gw-1"}
-        
-        mock_process = MagicMock()
-        mock_process.communicate.return_value = (b':0', b'')
-        mock_popen.return_value = mock_process
-        
-        gw = DockerGateway()
-        result = gw.sendCommand("my-gw", {"command": "sendString", "param1": "123"})
-        
-        assert result["ack"] is True
-        # Un appel xdotool par caractère, dans l'ordre
-        keys = [c[0][0][-1] for c in mock_popen.call_args_list if 'xdotool' in c[0][0][-1]]
-        assert keys == ['DISPLAY=:0 xdotool key 1', 'DISPLAY=:0 xdotool key 2', 'DISPLAY=:0 xdotool key 3']
+    @pytest.mark.parametrize("value", ["a b", ["a"], {"a": 1}])
+    def test_keys_are_arguments(self, value):
+        """La valeur reçue est passée à la page comme argument."""
+        with patch('HTTPLauncher.DockerGateway.get_gw_info', return_value={"Name": "my-gw-1"}), \
+                patch('subprocess.Popen') as popen, \
+                patch.object(DockerGateway, 'executeInExistingChromeSession') as execute:
+            popen.return_value.communicate.return_value = (b'3', b'')
+            for command in ("sendKey", "sendString"):
+                DockerGateway().sendCommand("my-gw", {"command": command, "param1": value})
+        assert popen.call_count == 2 and len({str(call.args) for call in popen.call_args_list}) == 1
+        assert all(call.args[1] == DockerGateway.KEYS_SCRIPT for call in execute.call_args_list)
 
     @patch('HTTPLauncher.DockerGateway.get_gw_info')
     def test_send_command_gateway_not_found(self, mock_gw_info):
@@ -749,7 +722,7 @@ def connector_gw():
             patch('subprocess.Popen') as popen, \
             patch.object(DockerGateway, 'executeInExistingChromeSession') as execute:
         process = MagicMock()
-        process.communicate.return_value = (b':99\n3', b'')  # DISPLAY_WEB, GW_ID
+        process.communicate.return_value = (b'3', b'')  # GW_ID
         popen.return_value = process
         yield DockerGateway(), execute, popen
 

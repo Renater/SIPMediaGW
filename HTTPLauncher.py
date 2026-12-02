@@ -434,50 +434,32 @@ class DockerGateway:
                 message = str(exc)
             raise RuntimeError("browser script failed: {}".format(message.splitlines()[0])) from None
 
+    # The IVR, the menu and the connectors listen to keydown on the document. A key sent there does
+    # not depend on the window that has the focus.
+    KEYS_SCRIPT = ("for (const key of arguments[0]) "
+                   "document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));")
+    KEY_NAMES = {'Enter': '#', 'Backspace': '*'}
+
+    def sendKeys(self, gwId: str, keys):
+        self.executeInExistingChromeSession(
+            gwId, self.KEYS_SCRIPT, [self.KEY_NAMES.get(key, key) for key in keys])
+
     def sendCommand(self, gwUid: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         gwData = DockerGateway.get_gw_info(gwUid)
         if gwData is None:
             raise ValueError("Gateway not found")
         gwName = gwData['Name']
 
-        gwSubProc = ['docker', 'exec', gwName, 'sh', '-c', 'printf "%s\\n%s" "$DISPLAY_WEB" "$GW_ID"']
+        gwSubProc = ['docker', 'exec', gwName, 'sh', '-c', 'printf "%s" "$GW_ID"']
         res = subprocess.Popen(gwSubProc, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         out, err = res.communicate()
-        lines = out.decode().splitlines()
-        DISPLAY_WEB = lines[0].strip() if len(lines) > 0 else ''
-        gwId = lines[1].strip() if len(lines) > 1 else ''
+        gwId = out.decode().strip()
         print(f"[COMMAND] id={gwName} payload={payload}")
 
         if payload['command'] == 'sendKey':
-            k = payload['param1']
-            if k == '#' or k == 'Enter':
-                k = 'numbersign'
-            if k == '*' or k == 'Backspace':
-                k = 'asterisk'
-            if k == '-':
-                k = 'minus'
-            gwSubProc = ['docker', 'exec', gwName,
-                            'sh', '-c',
-                            ('DISPLAY={} xdotool key {}'.format(DISPLAY_WEB, k))]
-            res = subprocess.Popen(gwSubProc, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            out, err = res.communicate()
+            self.sendKeys(gwId, [str(payload['param1'])])
         elif payload['command'] == 'sendString':
-            s = payload['param1']
-            # Envoie chaque caractère avec xdotool
-            for c in s:
-                if c == '#':
-                    k = 'numbersign'
-                elif c == '*':
-                    k = 'asterisk'
-                elif c == '-':
-                    k = 'minus'
-                else:
-                    k = c
-                gwSubProc = ['docker', 'exec', gwName,
-                                'sh', '-c',
-                                ('DISPLAY={} xdotool key {}'.format(DISPLAY_WEB, k))]
-                res = subprocess.Popen(gwSubProc, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                out, err = res.communicate()
+            self.sendKeys(gwId, list(str(payload['param1'])))
         elif payload['command'] == 'sendChat':
             msg = payload['param1']
             ok = self.executeInExistingChromeSession(
