@@ -96,6 +96,8 @@ class Browsing:
         self.loadJS(os.path.join(os.path.dirname(os.path.normpath(__file__)),
                                  '../browsing/assets/slidestreamer.js'))
         self.loadJS(os.path.join(os.path.dirname(os.path.normpath(__file__)),
+                                 '../browsing/assets/panelmirror.js'))
+        self.loadJS(os.path.join(os.path.dirname(os.path.normpath(__file__)),
                                  '../browsing/assets/{}.js'.format(self.modName)))
         self.driver.execute_script(self.initScript)
         self.driver.execute_script("window.meeting.join();")
@@ -160,6 +162,29 @@ class Browsing:
     def dualScreenLayout(self):
         pass
 
+    def panelMirrorAction(self, state):
+        """Pure decision for the panel mirror, one call per manageLayout tick.
+
+        state keys (read in-page by manageLayout): dualScreenOn, screenShared,
+        streamedSlide, mirrorOn, stale. panelOpen is no longer read
+        (re-ruled 2026-12-04): BY_DEFAULT joins arrive with no panel open,
+        so it cannot gate the start — and the mirror may run with no panel
+        mounted (empty columns, keys 3/5 fill them), so it cannot gate the
+        stop either. Share always wins: the mirror is never started while a
+        share is active, and is stopped if one starts mid-extract. Stale is
+        the only running-mirror stop besides master-off and share: the pump
+        only ever opens panels, so a legitimately panel-less mirror is not
+        a teardown case — it is the default BY_DEFAULT state.
+        """
+        share = bool(state.get("screenShared") or state.get("streamedSlide"))
+        if share:
+            return "stop" if state.get("mirrorOn") else "noop"
+        if not state.get("dualScreenOn"):
+            return "stop" if state.get("mirrorOn") else "noop"
+        if state.get("mirrorOn"):
+            return "stop" if state.get("stale") else "noop"
+        return "start"
+
     def manageLayout(self):
         if os.getenv("DUAL_SCREEN_LAYOUT") == "true":
             #if self.dualScreenOn ==True and self.slideSelector == None:
@@ -188,8 +213,54 @@ class Browsing:
             """
             self.driver.execute_script(js, slideRes)
             self.dualScreenLayout()
+            self.managePanelMirror()
         else: # single screen layout by default (nothing to do)
             return
+
+    def managePanelMirror(self):
+        # Adaptive dual screen, no-share mode: mirror the side panels
+        # (chat/participants) as columns into a second tab and reflow the
+        # main screen. The mirror may run with no panel mounted (BY_DEFAULT
+        # arrival — empty columns until keys 3/5 enable them); the decision
+        # is pure (panelMirrorAction, unit-tested) and this method only reads
+        # the state in-page and applies the action.
+        try:
+            state = self.driver.execute_script(
+                "return meeting && { dualScreenOn: !!meeting.dualScreenOn, "
+                "screenShared: meeting.screenShareState ? meeting.screenShareState() : false, "
+                "streamedSlide: !!(meeting.slideStreamer && meeting.slideStreamer.currentVideo), "
+                "mirrorOn: !!(meeting.panelMirror && ['running','stale'].indexOf(meeting.panelMirror.state()) >= 0), "
+                "stale: !!(meeting.panelMirror && meeting.panelMirror.isStale()) }")
+        except NoSuchWindowException:
+            print("Chromium window closed", flush=True)
+            self.driver = None
+            return
+        except WebDriverException as e:
+            print(f"Error reading panel mirror state: {e}", flush=True)
+            return
+        action = self.panelMirrorAction(state or {})
+        if action == "start":
+            # The typeof guards keep non-Visio modules (no panelState /
+            # startPanelMirror) at "noop" — the mirror is Visio-only today.
+            try:
+                self.driver.execute_script("if (typeof meeting.startPanelMirror === 'function') return meeting.startPanelMirror()")
+            except NoSuchWindowException:
+                print("Chromium window closed", flush=True)
+                self.driver = None
+                return
+            except WebDriverException as e:
+                print(f"Error starting panel mirror: {e}", flush=True)
+        elif action == "stop":
+            # setPanelExtraction(false) is belt-and-suspenders:
+            # stopPanelMirror() already removes the style.
+            try:
+                self.driver.execute_script("if (meeting.panelMirror) { meeting.stopPanelMirror(); meeting.setPanelExtraction(false); }")
+            except NoSuchWindowException:
+                print("Chromium window closed", flush=True)
+                self.driver = None
+                return
+            except WebDriverException as e:
+                print(f"Error stopping panel mirror: {e}", flush=True)
 
     def checkStreamedSlide(self):
         if not self.driver:

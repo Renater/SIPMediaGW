@@ -1,0 +1,549 @@
+/*
+ * PanelMirror — live DOM mirror of the Visio side panel in a second tab.
+ *
+ * When dual screen is ON and no screen share is active, the side panels
+ * (chat, participants) are cloned as columns into a background tab while
+ * the main screen reflows to the "panel closed" look. In dual mode the
+ * mirror may run with NO panel mounted (BY_DEFAULT arrival — the real app
+ * unmounts the <aside> when no panel is open): the columns are then empty
+ * until keys 3/5 enable them. The tab is the future source of the
+ * second-screen stream; this phase only extracts and renders.
+ *
+ * Extraction mechanism (off-screen park, full width):
+ *   The <aside> KEEPS its natural width and is moved out of view with the
+ *   same transform Visio itself uses to park a closed panel
+ *   (translateX(panel + margin)). The video area is re-inset to the app's
+ *   native "no panel" inset, so the main screen is pixel-identical to the
+ *   closed state. Keeping the panel at full width is deliberate: the chat
+ *   message list is a react-aria VIRTUALIZED listbox that renders zero rows
+ *   when its width collapses to 0 (measured live: w:0/rows:0 at 2px vs
+ *   rows:7 parked), which would make new messages unclonable. Parked, the
+ *   virtualizer stays alive and every new message lands in the DOM — and
+ *   sendChat keeps working (the textarea stays at its natural size).
+ *
+ * The mirror tab loads the real public CSS via <link> tags discovered from
+ * the meeting page at start() time (hash-named files change on Visio
+ * deploys, so they are never hard-coded; file:// sheets — the IVR — are
+ * skipped). The tab is opened once with window.open and reused; there is
+ * no Python fallback (popup blocking is disabled in the production Chrome
+ * args). If window.open fails, start() returns false and the mirror stays
+ * suspended — no partial state.
+ *
+ * Usage:
+ *   const pm = new PanelMirror('.lk-video-conference aside');
+ *   if (pm.start()) pm.applyExtraction(true);
+ *   ...
+ *   pm.stop();
+ */
+class PanelMirror {
+    constructor(selector, options = {}) {
+        this.selector = selector;
+        this.windowName = options.windowName || 'panel-mirror';
+        this.width = options.width || 400;
+        this.height = options.height || 780;
+        this.debounceMs = options.debounceMs || 120;
+        // Dual mode: when `panels` is given, the mirror shows one column per
+        // panel (chat | participants) and a pump keeps each fresh (see the
+        // dual-panel design). Without it, the class behaves exactly as the
+        // original single-column mirror.
+        this.panels = options.panels || null;
+        this.pumpMs = options.pumpMs || 1000;
+        this.staleGraceMs = options.staleGraceMs || 300;
+        this._sendHold = false;
+        this._lastOpen = null;
+        this._staleGrace = null;
+        this._pumpTimer = null;
+        // Re-ruled 2026-12-04: which mirror columns are shown. Defaults to
+        // OFF for every panel — the mirror starts with both columns empty;
+        // keys 3/5 (via visio.js interact) toggle them. The pump mounts only
+        // enabled panels; with none enabled it does nothing (a panel-less
+        // mirror is legitimate — the coordinator no longer reads
+        // panelOpen, re-ruled 2026-12-04).
+        this._enabled = {};
+        // Re-ruled 2026-12-04: the first start() syncs the columns from the
+        // main window (the open panel's column enabled, nothing open → all
+        // empty) exactly ONCE per instance — 3/5 toggles and stale
+        // restarts must not re-derive them.
+        this._enabledSynced = false;
+        if (this.panels) {
+            this.width = 740;   // 2 x 360px columns + gap + padding
+            for (const p of this.panels) this._enabled[p.name] = false;
+        }
+        // The opener is injectable so tests can simulate a blocked popup;
+        // production always uses window.open.
+        this.opener = options.opener || (() =>
+            window.open('about:blank', this.windowName,
+                        'width=' + this.width + ',height=' + this.height));
+
+        this._tab = null;
+        this._source = null;
+        this._stale = false;
+        this._state = 'idle';
+    }
+
+    /**
+     * Staleness self-check: the parent observer cannot fire if the WHOLE
+     * container remounts (LiveKit drift) — its target is detached with it.
+     * So state()/isStale() verify the source is still connected.
+     */
+    _selfCheckStale() {
+        if (this._stale) return;
+        // Dead mirror tab (user closed it): the coordinator only sees
+        // state()/isStale() on its next tick, so report stale immediately —
+        // no grace, there is nothing to remount. The pump halts on the same
+        // detection; start() reopens a fresh tab on the coordinator's next
+        // tick (the named tab is gone, so window.open yields a new one).
+        if (this._tab && this._tab.closed) {
+            this._markStale();
+            return;
+        }
+        if (!this._source || this._source.isConnected) return;
+        // Source detached: give a remount-style swap (the app replacing the
+        // <aside>, measured 64-73 ms) a grace window before going stale.
+        this._beginStaleGrace();
+    }
+
+    /**
+     * Stale grace: a source panel that disappears and reappears within
+     * staleGraceMs (a remount-style swap) is a silent re-attach; a truly
+     * closed panel only goes stale once the grace expires. Idempotent —
+     * repeated calls while the grace is pending are no-ops.
+     */
+    _beginStaleGrace() {
+        if (this._stale || this._staleGrace) return;
+        this._staleGrace = setTimeout(() => {
+            this._staleGrace = null;
+            this._markStale();
+        }, this.staleGraceMs);
+    }
+
+    /**
+     * The single stale transition, shared by the grace expiry and the
+     * dead-tab detection. Also halts the pump (a stale mirror must not
+     * keep clicking panels the coordinator believes are mirrored).
+     */
+    _markStale() {
+        this._stale = true;
+        this._stopPump();
+        // The pump is dead: the main screen's icons may go back to their
+        // normal (open-panel highlighted) look.
+        this._freezeIcons(false);
+        // Clear anything pending so a later transition cannot double-run.
+        if (this._staleGrace) { clearTimeout(this._staleGrace); this._staleGrace = null; }
+        if (this._pushTimer) { clearTimeout(this._pushTimer); this._pushTimer = null; }
+        if (this._contentObserver) { this._contentObserver.disconnect(); this._contentObserver = null; }
+        this._showPlaceholder();
+        console.warn('[PanelMirror] stale — mirror out of sync');
+    }
+
+    state() {
+        this._selfCheckStale();
+        if (this._stale) return 'stale';
+        return this._state;
+    }
+
+    isStale() {
+        this._selfCheckStale();
+        return this._stale;
+    }
+
+    /** Re-ruled 2026-12-04: is a mirror column enabled (shown)? */
+    isEnabled(name) { return !!this._enabled[name]; }
+
+    /**
+     * Toggle a mirror column on/off. Disabling empties the column
+     * completely and the enabled-aware _push keeps it empty while the panel
+     * stays mounted. Enabling a column whose panel is ALREADY mounted
+     * refreshes it now (no content change is pending, so schedule a push);
+     * enabling one whose panel is not mounted just arms the column — the
+     * pump mounts it on its next tick.
+     */
+    setEnabled(name, on) {
+        if (name in this._enabled) this._enabled[name] = !!on;
+        if (!this._tab || this._tab.closed) return;
+        const host = this._tab.document.getElementById('mirror-' + name);
+        if (!host) return;
+        if (!on) { host.innerHTML = ''; return; }
+        const p = this.panels && this.panels.find(x => x.name === name);
+        if (p && p.isOpen()) this._schedulePush();
+    }
+
+    /**
+     * Open (or reuse) the mirror tab, build its document, install the sync
+     * observers and push the current panel. Returns false — and leaves no
+     * trace — when the tab cannot be opened or is unusable. A tab that was
+     * navigated away is reused: only its document is rebuilt.
+     */
+    start() {
+        const source = document.querySelector(this.selector);
+        if (!source && !this.panels) {
+            console.error('[PanelMirror] source panel not found: ' + this.selector);
+            return false;
+        }
+        // Dual mode may start with NO panel mounted (BY_DEFAULT arrival —
+        // the real app fully unmounts the <aside> when no panel is open):
+        // the mirror document is built with the fixed panel width, there is
+        // no content observer, and a container watch re-attaches when the
+        // app mounts a panel (or the pump opens one for an enabled column).
+        // Nothing is forced open in the main window.
+        let tab = this._tab;
+        if (!tab || tab.closed) {
+            tab = this.opener();
+            if (!tab) {
+                console.error('[PanelMirror] window.open returned null — mirror suspended');
+                return false;
+            }
+        }
+        // Rebuild when the tab was navigated away (the host div is gone).
+        // Short-circuits when this._tab is null so a proxy whose document
+        // access throws is only touched inside the guarded block below.
+        const needsBuild = !this._tab ||
+            !tab.document.getElementById('panel-mirror-host');
+        try {
+            if (needsBuild) {
+                this._buildDocument(tab, source);
+            }
+        } catch (e) {
+            // A blocked-popup proxy throws on document access: close the tab
+            // and leave no partial state — the next tick retries. The pump
+            // and observers from a prior successful start() are disarmed
+            // here, not left armed with _state='idle'.
+            console.error('[PanelMirror] mirror tab unusable — suspended: ' + e);
+            this._disconnectObservers();
+            try { tab.close(); } catch (e2) { /* already gone */ }
+            this._tab = null;
+            this._source = null;
+            this._stale = false;
+            this._state = 'idle';
+            return false;
+        }
+        if (needsBuild) {
+            this._disconnectObservers();
+            this._installObservers(source);
+        }
+        this._tab = tab;
+        this._source = source;
+        this._stale = false;
+        if (this.panels && !this._enabledSynced) {
+            // First start: the mirror reflects the main window — the open
+            // panel's column is enabled, nothing open → all columns empty.
+            // Once per instance: 3/5 toggles and stale restarts must not
+            // re-sync (the coordinator reuses the same instance).
+            for (const p of this.panels) this._enabled[p.name] = p.isOpen();
+            this._enabledSynced = true;
+        }
+        this._push();
+        this._state = 'running';
+        if (this.panels) this._freezeIcons(true);
+        this._startPump();   // dual mode only (no-ops without `panels`)
+        return true;
+    }
+
+    /**
+     * Icon freeze (dual mode): the pump flips which panel the APP has
+     * mounted every ~2 s, and the app highlights the open panel's
+     * control-bar icon with a 0.2 s background fade — at 1 Hz that reads
+     * on the main screen as two icons blinking alternately. While the
+     * dual mirror runs, force both icons to the closed (unselected)
+     * look so the main screen stays visually still; the open/closed
+     * STATE (data-attr, aria-*) is untouched, and the normal highlight
+     * returns on stop() / after a stale transition.
+     */
+    _freezeIcons(on) {
+        const id = 'panel-icon-freeze';
+        let style = document.getElementById(id);
+        if (on && !style) {
+            style = document.createElement('style');
+            style.id = id;
+            style.textContent =
+                'button[data-attr^="controls-chat-"],' +
+                'button[data-attr^="controls-participants-"]{' +
+                ' background-color: rgba(179,179,231,0.075) !important;' +
+                ' color: #ffffff !important;}';
+            document.head.appendChild(style);
+        } else if (!on && style) {
+            style.remove();
+        }
+    }
+
+    /** Close the tab, disconnect observers, remove the extraction style. Idempotent. */
+    stop() {
+        this._disconnectObservers();
+        this.applyExtraction(false);
+        this._freezeIcons(false);
+        if (this._tab && !this._tab.closed) {
+            try { this._tab.close(); } catch (e) { /* already gone */ }
+        }
+        this._tab = null;
+        this._source = null;
+        this._stale = false;
+        this._state = 'idle';
+    }
+
+    /**
+     * Reflow the main screen to the "panel closed" look by parking the
+     * <aside> off-screen (full width, Visio's own closed-panel transform)
+     * and re-insetting the video area to the native "no panel" inset.
+     * The panel stays mounted at full size so React — including the chat
+     * listbox virtualizer — keeps updating it; it remains the live source
+     * for the mirror.
+     */
+    applyExtraction(on) {
+        const id = 'panel-extraction-style';
+        let style = document.getElementById(id);
+        if (on && !style) {
+            style = document.createElement('style');
+            style.id = id;
+            style.textContent =
+                '.lk-video-conference > div:first-child{' +
+                ' left: var(--lk-grid-gap) !important;' +
+                ' right: var(--lk-grid-gap) !important;}' +
+                '.lk-video-conference aside{' +
+                ' transform: translateX(calc(var(--sizes-room-side-panel)' +
+                ' + var(--sizes-room-side-panel-margin))) !important;}';
+            document.head.appendChild(style);
+        } else if (!on && style) {
+            style.remove();
+        }
+    }
+
+    _buildDocument(tab, source) {
+        // Discover the meeting page's stylesheets at setup time.
+        const links = [...document.querySelectorAll('link[rel=stylesheet]')]
+            .map(l => l.getAttribute('href'))
+            .filter(href => href && !href.startsWith('file://'));
+        // A dual mirror can start with no <aside> mounted (BY_DEFAULT
+        // arrival) — fall back to the app's fixed side-panel width.
+        const panelWidth = (source && source.offsetWidth) || 360;
+        const doc = tab.document;
+        // The clone's root IS the panel element; force it in-flow so the
+        // app's absolute meeting position (measured live: the clone sat at
+        // x:896 in the 1280px mirror window) does not strand the content.
+        // The rule must target the clone directly — the clone has no
+        // .lk-video-conference ancestor, so a descendant selector built
+        // from this.selector would never match.
+        const placement = this.panels
+            ? '.mirror-col > *{position:static !important;}'
+            : '#panel-mirror-host > *{position:static !important;}';
+        const layout = this.panels
+            ? '#panel-mirror-host{display:flex;gap:8px;width:' + (panelWidth * 2 + 8) + 'px;height:100%;}' +
+              '.mirror-col{width:' + panelWidth + 'px;height:100%;overflow-y:auto;background:#111;}'
+            : '#panel-mirror-host{width:' + panelWidth + 'px;height:100%;overflow-y:auto;}';
+        const body = this.panels
+            ? '<div id="panel-mirror-host">' +
+              '<div class="mirror-col" id="mirror-chat"></div>' +
+              '<div class="mirror-col" id="mirror-participants"></div>' +
+              '</div>'
+            : '<div id="panel-mirror-host"></div>';
+        doc.open();
+        doc.write(
+            '<!doctype html><html><head><meta charset="utf-8">' +
+            links.map(href => '<link rel="stylesheet" href="' + href + '">').join('') +
+            '<style>html,body{margin:0;height:100%;background:#000;}' +
+            layout + placement +
+            '</style>' +
+            '</head><body>' + body + '</body></html>'
+        );
+        doc.close();
+    }
+
+    _installObservers(source) {
+        // Content sync: any change inside the panel re-pushes the clone.
+        // No source (a dual mirror started with no panel mounted) has
+        // nothing to watch yet — the container watch below creates one.
+        if (source) {
+            this._contentObserver = new MutationObserver(() => this._schedulePush());
+            this._contentObserver.observe(source, {
+                childList: true, subtree: true, characterData: true
+            });
+        }
+        // Staleness + panel swap: the app fully unmounts the <aside> when a
+        // panel closes, and swaps it when the user switches panels
+        // (chat <-> participants). Watching the parent (not the panel)
+        // catches both. With no source, watch the container instead — a
+        // panel-less mirror is legitimate (BY_DEFAULT), so only a source
+        // that WAS attached can go stale.
+        this._parentObserver = new MutationObserver(() => {
+            const now = document.querySelector(this.selector);
+            if (!now) {
+                // The panel may come back within the grace window (a
+                // remount-style swap) — do not go stale immediately. A
+                // mirror that never had a source stays running.
+                if (this._source) this._beginStaleGrace();
+            } else if (now !== this._source) {
+                // A different panel element took its place: re-attach and
+                // keep the same tab (spec: the tab is reused across panel
+                // switches, not reopened). A pending grace is exactly this
+                // case — clear it so the swap is silent.
+                if (this._staleGrace) { clearTimeout(this._staleGrace); this._staleGrace = null; }
+                this._source = now;
+                this._stale = false;
+                // Explicit disconnect: observe() would drop the old target
+                // anyway, but the intent (one target at a time) must be
+                // visible — and it guards against a future observer that
+                // accumulates targets. _markStale may have nulled the
+                // content observer (dead-tab path) — recreate it then.
+                if (!this._contentObserver) {
+                    this._contentObserver = new MutationObserver(() => this._schedulePush());
+                } else {
+                    this._contentObserver.disconnect();
+                }
+                this._contentObserver.observe(now, {
+                    childList: true, subtree: true, characterData: true
+                });
+                this._state = 'running';
+                this._push();
+            }
+        });
+        // The panel's parent — or the container (the selector's first
+        // component) when no panel is mounted yet.
+        const watched = source
+            ? source.parentElement
+            : document.querySelector(this.selector.split(' ')[0]);
+        if (watched) {
+            this._parentObserver.observe(watched, { childList: true });
+        }
+    }
+
+    /**
+     * Suspend / resume the panel pump. setSendHold(true) is set by
+     * visio.js sendChat() around its whole delivery sequence: while a
+     * send is in flight the pump must not flip panels (the chat view
+     * being remounted mid-send would drop the send). Safe to call on a
+     * single-mode mirror — _pumpTick is never installed without panels.
+     */
+    setSendHold(on) {
+        this._sendHold = !!on;
+    }
+
+    /**
+     * Panel pump (dual mode): the app mounts only ONE side panel at a time,
+     * so the two mirror columns cannot both be live. This timer flips which
+     * panel is mounted every pumpMs; each ENABLED column is therefore live
+     * half the time and at most ~2 ticks stale (invariant while at least
+     * one column is enabled). The pump only ever clicks a panel's OPEN
+     * button (controls-<name>-closed), so it can never close a panel — and
+     * it does nothing at all when no column is enabled (nothing mounted,
+     * nothing to cycle).
+     */
+    _startPump() {
+        if (!this.panels || this._pumpTimer) return;
+        this._pumpTimer = setInterval(() => this._pumpTick(), this.pumpMs);
+    }
+
+    _stopPump() {
+        if (this._pumpTimer) { clearInterval(this._pumpTimer); this._pumpTimer = null; }
+    }
+
+    _pumpTick() {
+        if (this._sendHold) return;   // a sendChat is in flight (see setSendHold)
+        if (this._state !== 'running' || !this._tab) return;
+        if (this._tab.closed) {       // dead tab: halt within one tick
+            this._stopPump();
+            this._markStale();
+            return;
+        }
+        const enabled = this.panels.filter(p => this._enabled[p.name]);
+        const open = this.panels.find(p => p.isOpen());
+        if (enabled.length === 0) {
+            // Nothing enabled: do nothing — keep any mounted panel as-is,
+            // never open one, never cycle. A panel-less mirror is
+            // legitimate (BY_DEFAULT arrival); the coordinator no longer
+            // needs a mounted panel to keep the tab alive.
+            if (open) this._lastOpen = open.name;
+            return;
+        }
+        if (!open) {
+            // No panel mounted: mount the first enabled one.
+            const btn = document.querySelector(enabled[0].openBtn);
+            if (btn) btn.click();
+            this._lastOpen = enabled[0].name;
+            return;
+        }
+        if (!this._enabled[open.name]) {
+            // The mounted panel was just disabled: switch to the first enabled.
+            const btn = document.querySelector(enabled[0].openBtn);
+            if (btn) btn.click();
+            this._lastOpen = enabled[0].name;
+            return;
+        }
+        // The open panel is enabled: cycle to the next enabled one only when
+        // more than one is enabled and we've already spent a tick on this one.
+        if (enabled.length > 1 && open.name === this._lastOpen) {
+            const next = enabled.find(p => p.name !== open.name);
+            const btn = document.querySelector(next.openBtn);
+            if (btn) btn.click();     // openBtn only ever OPENS
+        }
+        this._lastOpen = open.name;
+    }
+
+    _disconnectObservers() {
+        this._stopPump();
+        if (this._staleGrace) { clearTimeout(this._staleGrace); this._staleGrace = null; }
+        if (this._contentObserver) { this._contentObserver.disconnect(); this._contentObserver = null; }
+        if (this._parentObserver) { this._parentObserver.disconnect(); this._parentObserver = null; }
+        if (this._pushTimer) { clearTimeout(this._pushTimer); this._pushTimer = null; }
+    }
+
+    _schedulePush() {
+        if (this._pushTimer) clearTimeout(this._pushTimer);
+        this._pushTimer = setTimeout(() => { this._pushTimer = null; this._push(); }, this.debounceMs);
+    }
+
+    _push() {
+        if (!this._tab || this._tab.closed) return;
+        const source = document.querySelector(this.selector);
+        if (!source) return;
+        const doc = this._tab.document;
+        if (this.panels) {
+            // Route the clone to the column of the OPEN panel — but only if
+            // that column is enabled. A disabled column stays completely
+            // empty even while its panel is still mounted (the pump keeps a
+            // panel mounted to keep the tab alive; it must not leak into a
+            // column the user turned off).
+            const open = this.panels.find(p => p.isOpen());
+            if (!open || !this._enabled[open.name]) return;
+            const host = doc.getElementById('mirror-' + open.name);
+            if (!host) return;
+            host.innerHTML = '';
+            host.appendChild(source.cloneNode(true));
+        } else {
+            const host = doc.getElementById('panel-mirror-host');
+            if (!host) return;
+            host.innerHTML = '';
+            host.appendChild(source.cloneNode(true));
+        }
+    }
+
+    _showPlaceholder() {
+        if (!this._tab || this._tab.closed) return;
+        const doc = this._tab.document;
+        if (this.panels) {
+            for (const p of this.panels) {
+                const host = doc.getElementById('mirror-' + p.name);
+                if (!host) continue;
+                if (this._enabled[p.name]) {
+                    host.innerHTML = ''; host.textContent = 'Panel closed';
+                } else {
+                    host.innerHTML = '';   // a disabled column stays empty
+                }
+            }
+        } else {
+            const host = doc.getElementById('panel-mirror-host');
+            if (!host) return;
+            host.innerHTML = '';
+            host.textContent = 'Panel closed';
+        }
+    }
+}
+
+// Expose the class on window for the coordinator and the tests.
+// Re-evaluation safety does NOT come from this line: the class above is
+// still declared at global scope, so re-evaluating this file verbatim on a
+// page that already has it throws "Identifier already declared". Callers
+// that must re-inject (the E2E on a running page) build the fresh class in
+// a function scope (new Function) and patch the existing class's prototype
+// instead. Production is unaffected: the gateway evaluates the file once,
+// on a fresh page, inside Selenium's function-scope wrapper.
+window.PanelMirror = PanelMirror;
+

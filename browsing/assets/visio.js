@@ -260,14 +260,59 @@ class Visio extends UIHelper{
         return {
             media: this.mediaState(),
             panels: this.panelState(),
-            screenShare: this.screenShareState(),
-            dualScreen: this.dualScreenOn
+            screenShare: this.screenShareState()
         };
     }
     screenShareState() {
         // A screen being shared, by anyone — the room's own content included:
         // what slideShot captures, found the same way.
         return document.querySelector("video[data-lk-source='screen_share']") !== null;
+    }
+    /*
+     * Panel mirror (adaptive dual screen, no-share mode).
+     *
+     * When dualScreenOn is set and no screen share is active, the open side
+     * panel (chat or participants) is mirrored live into a second tab while
+     * the main screen reflows to the "panel closed" look. The Python
+     * coordinator (manageLayout) decides start/stop each tick; these three
+     * methods are its interface. startPanelMirror() is the only one gated
+     * on dualScreenOn — stop must still work after the flag flips off.
+     */
+    startPanelMirror() {
+        if (!this.dualScreenOn) {
+            return false;
+        }
+        if (!this.panelMirror) {
+            // Dual mode: the mirror shows chat and participants side by
+            // side and a 1 Hz pump inside the mirror keeps both fresh by
+            // flipping which panel the app has mounted (it only ever
+            // clicks the OPEN button of a panel, so it cannot close one).
+            this.panelMirror = new PanelMirror('.lk-video-conference aside', {
+                panels: [
+                    { name: 'chat',
+                      openBtn: 'button[data-attr*="controls-chat-closed"]',
+                      isOpen: () => !!document.querySelector('[data-attr="controls-chat-open"]') },
+                    { name: 'participants',
+                      openBtn: 'button[data-attr*="controls-participants-closed"]',
+                      isOpen: () => !!document.querySelector('[data-attr="controls-participants-open"]') }
+                ]
+            });
+        }
+        const started = this.panelMirror.start();
+        if (started) {
+            this.panelMirror.applyExtraction(true);
+        }
+        return started;
+    }
+    stopPanelMirror() {
+        if (this.panelMirror) {
+            this.panelMirror.stop();
+        }
+    }
+    setPanelExtraction(on) {
+        if (this.panelMirror) {
+            this.panelMirror.applyExtraction(on);
+        }
     }
     panelState() {
         // Visio's side panels (chat, participants, info) carry a data-attr
@@ -290,9 +335,6 @@ class Visio extends UIHelper{
         };
     }
     interact(key) {
-        // DTMF carries letters in upper case (RFC 4733 events A-D): a room pressing
-        // the "a" reaction sends "A". Match keys case-insensitively.
-        key = String(key).toLowerCase();
         const reactionKeys = {
             "7": "thumbs-up",
             "8": "red-heart",
@@ -305,12 +347,28 @@ class Visio extends UIHelper{
             document.querySelector('[aria-label*="Ctrl+d"]').click();
         if (key == "2")
             document.querySelector('[aria-label*="Ctrl+e"]').click();
+        // Re-ruled 2026-12-04: while the dual mirror runs, 3/5 toggle the
+        // mirror COLUMNS (setEnabled), not the app's open panel — the pump
+        // owns the app panel, and a keypress must never close the only open
+        // panel (panelOpen false → the frozen coordinator stops the mirror).
+        // Without the mirror, the original app toggle is preserved.
+        const mirrorRunning =
+            this.panelMirror && this.panelMirror.state() === 'running';
+        const panelKey = (name) => {
+            if (mirrorRunning) {
+                this.panelMirror.setEnabled(name, !this.panelMirror.isEnabled(name));
+                return;
+            }
+            const sel = 'button[data-attr*="controls-' + name + '-closed"], button[data-attr*="controls-' + name + '-open"]';
+            const b = document.querySelector(sel);
+            if (b) b.click();
+        };
         if (key == "3" || key == "c")
-            document.querySelector('button[data-attr*="controls-chat-closed"], button[data-attr*="controls-chat-open"]').click();
+            panelKey('chat');
         if (key == "4")
             document.querySelector('button[data-attr*="controls-hand-raise"], button[data-attr*="controls-hand-lower"]').click();
         if (key == "5")
-            document.querySelector('button[data-attr*="controls-participants-closed"], button[data-attr*="controls-participants-open"]').click();
+            panelKey('participants');
         if (key == "6")
             this.dualScreenOn = !this.dualScreenOn;
         if (key == "0")
@@ -339,41 +397,54 @@ class Visio extends UIHelper{
             console.error('[\u2717] Empty chat message');
             return false;
         }
-        // The chat textarea is only mounted while the chat panel is open.
-        const closed = document.querySelector('[data-attr="controls-chat-closed"]');
-        if (closed) {
-            closed.click();
+        // Suspend the dual-mirror pump for the whole delivery sequence:
+        // while a send is in flight the chat view must not be swapped
+        // out by the pump (a mid-send remount would drop the send).
+        // Released on every exit path by the finally below.
+        if (this.panelMirror) {
+            this.panelMirror.setSendHold(true);
         }
-        let textarea;
         try {
-            textarea = await this.waitForElement('textarea', { visible: true }, 5000);
-        } catch (e) {
-            console.error('[\u2717] Chat textarea not reachable');
-            return false;
-        }
-        // Native setter, so that React registers the new value
-        const nativeSetter = Object.getOwnPropertyDescriptor(
-            window.HTMLTextAreaElement.prototype,
-            'value'
-        ).set;
-        nativeSetter.call(textarea, message);
-        textarea.dispatchEvent(new Event('input', { bubbles: true }));
-        // The send button stays disabled until React has re-rendered.
-        const sendButton = textarea.parentElement.querySelector('button');
-        if (!sendButton) {
-            console.error('[\u2717] Chat send button not found');
-            return false;
-        }
-        const start = Date.now();
-        while (sendButton.disabled) {
-            if (Date.now() - start > 5000) {
-                console.error('[\u2717] Chat send button stayed disabled');
+            // The chat textarea is only mounted while the chat panel is open.
+            const closed = document.querySelector('[data-attr="controls-chat-closed"]');
+            if (closed) {
+                closed.click();
+            }
+            let textarea;
+            try {
+                textarea = await this.waitForElement('textarea', { visible: true }, 5000);
+            } catch (e) {
+                console.error('[\u2717] Chat textarea not reachable');
                 return false;
             }
-            await new Promise(r => setTimeout(r, 50));
+            // Native setter, so that React registers the new value
+            const nativeSetter = Object.getOwnPropertyDescriptor(
+                window.HTMLTextAreaElement.prototype,
+                'value'
+            ).set;
+            nativeSetter.call(textarea, message);
+            textarea.dispatchEvent(new Event('input', { bubbles: true }));
+            // The send button stays disabled until React has re-rendered.
+            const sendButton = textarea.parentElement.querySelector('button');
+            if (!sendButton) {
+                console.error('[\u2717] Chat send button not found');
+                return false;
+            }
+            const start = Date.now();
+            while (sendButton.disabled) {
+                if (Date.now() - start > 5000) {
+                    console.error('[\u2717] Chat send button stayed disabled');
+                    return false;
+                }
+                await new Promise(r => setTimeout(r, 50));
+            }
+            sendButton.click();
+            return true;
+        } finally {
+            if (this.panelMirror) {
+                this.panelMirror.setSendHold(false);
+            }
         }
-        sendButton.click();
-        return true;
     }
     hasLeft() {
         // Visio redirects to /feedback once the participant is out of the
