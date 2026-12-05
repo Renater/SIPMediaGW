@@ -50,6 +50,9 @@ class PanelMirror {
         this.pumpMs = options.pumpMs || 1000;
         this.staleGraceMs = options.staleGraceMs || 300;
         this._sendHold = false;
+        // Key 5 in dual mode cycles the participants column; _push re-applies
+        // this stored target scrollTop after each clone replacement.
+        this._participantsScroll = 0;
         this._lastOpen = null;
         this._staleGrace = null;
         this._pumpTimer = null;
@@ -157,12 +160,45 @@ class PanelMirror {
      */
     setEnabled(name, on) {
         if (name in this._enabled) this._enabled[name] = !!on;
-        if (!this._tab || this._tab.closed) return;
-        const host = this._tab.document.getElementById('mirror-' + name);
+        const host = this._host(name);
         if (!host) return;
         if (!on) { host.innerHTML = ''; return; }
+        // any enable path (key 5, E2E, tests) starts at the top
+        if (name === 'participants') this._participantsScroll = 0;
         const p = this.panels && this.panels.find(x => x.name === name);
         if (p && p.isOpen()) this._schedulePush();
+    }
+
+    /** The mirror tab's column element, null when the tab is unusable. */
+    _host(name) {
+        return this._tab && !this._tab.closed
+            ? this._tab.document.getElementById('mirror-' + name) : null;
+    }
+
+    /**
+     * Key 5 while the dual mirror runs: a CYCLE on the participants column
+     * — open at top, one viewport down per press, close at the bottom. No
+     * scroll-up: reopening starts at the top (setEnabled resets the stored
+     * target). A press before the column has content is a no-op: an empty
+     * column (placeholder text only) is not "at the bottom" — guards a
+     * fast double-tap.
+     */
+    pageParticipants() {
+        const host = this._host('participants');
+        if (!host) return;
+        if (!this._enabled['participants']) {
+            this.setEnabled('participants', true);
+            return;
+        }
+        if (!host.firstElementChild) return;   // no content pushed yet
+        if (host.scrollTop + host.clientHeight >= host.scrollHeight - 1) {
+            this.setEnabled('participants', false);
+            return;
+        }
+        const next = Math.min(host.scrollTop + host.clientHeight,
+                              host.scrollHeight - host.clientHeight);
+        this._participantsScroll = next;
+        host.scrollTop = next;
     }
 
     /**
@@ -505,6 +541,12 @@ class PanelMirror {
             host.innerHTML = '';
             host.appendChild(source.cloneNode(true));
             if (open.name === 'chat') this._scrollChatToBottom(host);
+            if (open.name === 'participants') {
+                // re-apply the key-5 cycle position (the fresh clone reset
+                // scrollTop to 0), clamped to the new content height
+                const max = host.scrollHeight - host.clientHeight;
+                host.scrollTop = Math.max(0, Math.min(this._participantsScroll, max));
+            }
         } else {
             const host = doc.getElementById('panel-mirror-host');
             if (!host) return;
