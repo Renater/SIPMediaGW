@@ -53,12 +53,9 @@ class PanelMirror {
         this._lastOpen = null;
         this._staleGrace = null;
         this._pumpTimer = null;
-        // Re-ruled 2026-12-04: which mirror columns are shown. Defaults to
-        // OFF for every panel — the mirror starts with both columns empty;
+        // Defaults to OFF for every panel — the mirror starts with both columns empty;
         // keys 3/5 (via visio.js interact) toggle them. The pump mounts only
-        // enabled panels; with none enabled it does nothing (a panel-less
-        // mirror is legitimate — the coordinator no longer reads
-        // panelOpen, re-ruled 2026-12-04).
+        // enabled panels; with none enabled it does nothing.
         this._enabled = {};
         // Re-ruled 2026-12-04: the first start() syncs the columns from the
         // main window (the open panel's column enabled, nothing open → all
@@ -507,11 +504,26 @@ class PanelMirror {
             if (!host) return;
             host.innerHTML = '';
             host.appendChild(source.cloneNode(true));
+            if (open.name === 'chat') this._scrollChatToBottom(host);
         } else {
             const host = doc.getElementById('panel-mirror-host');
             if (!host) return;
             host.innerHTML = '';
             host.appendChild(source.cloneNode(true));
+        }
+    }
+
+    /**
+     * The mirror's chat column is always at the
+     * bottom — the latest messages must be in view. Called after each push
+     * that filled the chat column: every scrollable element inside it
+     * (the app's listbox in the real meeting, the column as fallback) is
+     * snapped to the bottom. Instant (no smooth): the tab may be streamed.
+     */
+    _scrollChatToBottom(host) {
+        const els = [host, ...host.querySelectorAll('*')];
+        for (const e of els) {
+            if (e.scrollHeight > e.clientHeight) e.scrollTop = e.scrollHeight;
         }
     }
 
@@ -537,13 +549,5 @@ class PanelMirror {
     }
 }
 
-// Expose the class on window for the coordinator and the tests.
-// Re-evaluation safety does NOT come from this line: the class above is
-// still declared at global scope, so re-evaluating this file verbatim on a
-// page that already has it throws "Identifier already declared". Callers
-// that must re-inject (the E2E on a running page) build the fresh class in
-// a function scope (new Function) and patch the existing class's prototype
-// instead. Production is unaffected: the gateway evaluates the file once,
-// on a fresh page, inside Selenium's function-scope wrapper.
 window.PanelMirror = PanelMirror;
 
