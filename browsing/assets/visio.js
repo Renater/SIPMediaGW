@@ -356,7 +356,13 @@ class Visio extends UIHelper{
             this.panelMirror && this.panelMirror.state() === 'running';
         const panelKey = (name) => {
             if (mirrorRunning) {
-                this.panelMirror.setEnabled(name, !this.panelMirror.isEnabled(name));
+                if (name === 'participants') {
+                    // Ruling 2026-12-05: 5 is a cycle (open -> page down ->
+                    // close at the bottom); 3 stays a column toggle.
+                    this.panelMirror.pageParticipants();
+                } else {
+                    this.panelMirror.setEnabled(name, !this.panelMirror.isEnabled(name));
+                }
                 return;
             }
             const sel = 'button[data-attr*="controls-' + name + '-closed"], button[data-attr*="controls-' + name + '-open"]';
