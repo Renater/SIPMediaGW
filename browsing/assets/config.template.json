@@ -279,6 +279,16 @@
           }
         },
         {
+          "dtmf": 7,
+          "en": "Pin / Unpin the active speaker",
+          "fr": "Épingler / Désépingler le participant actif",
+          "icon": "main_speaker_icon",
+          "enable": {
+            "value": ${DUAL_SCREEN_LAYOUT},
+            "ref": true
+          }
+        },
+        {
           "dtmf": 0,
           "en": "Show / Hide meeting details",
           "fr": "Afficher / Masquer les informations",

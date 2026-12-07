@@ -10,6 +10,15 @@ class Visio extends UIHelper{
         this.passwordPrompt = JSON.parse(prompts)[lang]['password'];
         this.slideSelector = "video.lk-participant-media-video[data-lk-source='screen_share']";
         this.dualScreenOn = dualScreenOn.toLowerCase() == 'true';
+        // Speaker-video overlay (key 7): the live tile selectors
+        // The app sets data-lk-audio-muted on the tile itself;
+        // the red badge rendered over it is a lagging decoration of the same state, 
+        // not a reliable marker.
+        this.speakerSelectors = {
+            tileSel: ".lk-participant-tile",
+            cameraSel: "video.lk-participant-media-video[data-lk-source='camera']",
+            micMutedSel: '[data-lk-audio-muted="true"]'
+        };
     }
 
     async join() {
@@ -301,10 +310,21 @@ class Visio extends UIHelper{
         const started = this.panelMirror.start();
         if (started) {
             this.panelMirror.applyExtraction(true);
+            // The key-7 speaker-video overlay shares the mirror tab.
+            if (!this.speakerMirror) {
+                this.speakerMirror = new SpeakerMirror(this.panelMirror.tab(),
+                    this.speakerSelectors);
+                this.speakerMirror.start();
+            }
         }
         return started;
     }
     stopPanelMirror() {
+        // The overlay dies with the mirror window.
+        if (this.speakerMirror) {
+            this.speakerMirror.destroy();
+            this.speakerMirror = null;
+        }
         if (this.panelMirror) {
             this.panelMirror.stop();
         }
@@ -335,11 +355,13 @@ class Visio extends UIHelper{
         };
     }
     interact(key) {
+        // 7 is the speaker-video overlay (see below) — the reactions
+        // are on 8/9/a/b.
         const reactionKeys = {
-            "7": "thumbs-up",
-            "8": "red-heart",
-            "9": "clapping-hands",
-            "a": "face-with-tears-of-joy"
+            "8": "thumbs-up",
+            "9": "red-heart",
+            "a": "clapping-hands",
+            "b": "face-with-tears-of-joy"
         };
         if (key in reactionKeys)
             this.reaction(reactionKeys[key]);
@@ -347,7 +369,7 @@ class Visio extends UIHelper{
             document.querySelector('[aria-label*="Ctrl+d"]').click();
         if (key == "2")
             document.querySelector('[aria-label*="Ctrl+e"]').click();
-        // Re-ruled 2026-12-04: while the dual mirror runs, 3/5 toggle the
+        // While the dual mirror runs, 3/5 toggle the
         // mirror COLUMNS (setEnabled), not the app's open panel — the pump
         // owns the app panel, and a keypress must never close the only open
         // panel (panelOpen false → the frozen coordinator stops the mirror).
@@ -357,7 +379,7 @@ class Visio extends UIHelper{
         const panelKey = (name) => {
             if (mirrorRunning) {
                 if (name === 'participants') {
-                    // Ruling 2026-12-05: 5 is a cycle (open -> page down ->
+                    // 5 is a cycle (open -> page down ->
                     // close at the bottom); 3 stays a column toggle.
                     this.panelMirror.pageParticipants();
                 } else {
@@ -377,6 +399,13 @@ class Visio extends UIHelper{
             panelKey('participants');
         if (key == "6")
             this.dualScreenOn = !this.dualScreenOn;
+        // 7: the speaker-video overlay cycle (small -> full -> off),
+        // only while the dual mirror runs — no-op otherwise.
+        if (key == "7") {
+            if (mirrorRunning && this.speakerMirror) {
+                this.speakerMirror.cycle();
+            }
+        }
         if (key == "0")
             document.querySelector('button[data-attr*="controls-info-closed"], button[data-attr*="controls-info-open"]').click();
         if (key == "s" || key == "q") {
