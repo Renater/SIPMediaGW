@@ -6,8 +6,8 @@
  * the main screen reflows to the "panel closed" look. In dual mode the
  * mirror may run with NO panel mounted (BY_DEFAULT arrival — the real app
  * unmounts the <aside> when no panel is open): the columns are then empty
- * until keys 3/5 enable them. The tab is the future source of the
- * second-screen stream; this phase only extracts and renders.
+ * until the chat/participants actions enable them. The tab is the future
+ * source of the second-screen stream; this phase only extracts and renders.
  *
  * Extraction mechanism (off-screen park, full width):
  *   The <aside> KEEPS its natural width and is moved out of view with the
@@ -50,15 +50,17 @@ class PanelMirror {
         this.pumpMs = options.pumpMs || 1000;
         this.staleGraceMs = options.staleGraceMs || 300;
         this._sendHold = false;
-        // Key 5 in dual mode cycles the participants column; _push re-applies
-        // this stored target scrollTop after each clone replacement.
+        // The participants action in dual mode cycles the column; _push
+        // re-applies this stored target scrollTop after each clone
+        // replacement.
         this._participantsScroll = 0;
         this._lastOpen = null;
         this._staleGrace = null;
         this._pumpTimer = null;
         // Defaults to OFF for every panel — the mirror starts with both columns empty;
-        // keys 3/5 (via visio.js interact) toggle them. The pump mounts only
-        // enabled panels; with none enabled it does nothing.
+        // the chat/participants actions (via visio.js interact) toggle them.
+        // The pump mounts only enabled panels; with none enabled it does
+        // nothing.
         this._enabled = {};
         // Re-ruled 2026-12-04: the first start() syncs the columns from the
         // main window (the open panel's column enabled, nothing open → all
@@ -163,7 +165,7 @@ class PanelMirror {
         const host = this._host(name);
         if (!host) return;
         if (!on) { host.innerHTML = ''; return; }
-        // any enable path (key 5, E2E, tests) starts at the top
+        // any enable path (cycle action, E2E, tests) starts at the top
         if (name === 'participants') this._participantsScroll = 0;
         const p = this.panels && this.panels.find(x => x.name === name);
         if (p && p.isOpen()) this._schedulePush();
@@ -175,11 +177,16 @@ class PanelMirror {
             ? this._tab.document.getElementById('mirror-' + name) : null;
     }
 
+    /** The mirror tab's window, null when the tab is unusable. */
+    tab() {
+        return this._tab && !this._tab.closed ? this._tab : null;
+    }
+
     /**
-     * Key 5 while the dual mirror runs: a CYCLE on the participants column
-     * — open at top, one viewport down per press, close at the bottom. No
-     * scroll-up: reopening starts at the top (setEnabled resets the stored
-     * target). A press before the column has content is a no-op: an empty
+     * The participants action while the dual mirror runs: a CYCLE on the
+     * column — open at top, one viewport down per press, close at the
+     * bottom. No scroll-up: reopening starts at the top (setEnabled resets
+     * the stored target). A press before the column has content is a no-op: an empty
      * column (placeholder text only) is not "at the bottom" — guards a
      * fast double-tap.
      */
@@ -542,8 +549,8 @@ class PanelMirror {
             host.appendChild(source.cloneNode(true));
             if (open.name === 'chat') this._scrollChatToBottom(host);
             if (open.name === 'participants') {
-                // re-apply the key-5 cycle position (the fresh clone reset
-                // scrollTop to 0), clamped to the new content height
+                // re-apply the participants-cycle position (the fresh clone
+                // reset scrollTop to 0), clamped to the new content height
                 const max = host.scrollHeight - host.clientHeight;
                 host.scrollTop = Math.max(0, Math.min(this._participantsScroll, max));
             }
