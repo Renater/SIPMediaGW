@@ -18,6 +18,7 @@ services:
           - "${ROOM}"
     ports:
       - 127.0.0.1:951${ID}:9515
+      - 127.0.0.1:808${ID}:8080
     init: true
     tmpfs:
       - /tmp

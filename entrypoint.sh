@@ -215,6 +215,9 @@ else
     ### Event server ###
     exec python3 src/eventServer.py 1> >( logParse -p "Event Server") \
                                     2> >( logParse -p "Event Server") &
+    ### Slide bridge (WebSocket -> MJPEG on 8080, published 127.0.0.1:808${ID}) ###
+    python3 src/slideBridge.py 1> >( logParse -p "Slide Bridge") \
+                               2> >( logParse -p "Slide Bridge") &
 fi
 
 if [ "$WITH_TRANSCRIPT" == "true" ]; then
