@@ -17,7 +17,12 @@ class Visio extends UIHelper{
         this.speakerSelectors = {
             tileSel: ".lk-participant-tile",
             cameraSel: "video.lk-participant-media-video[data-lk-source='camera']",
-            micMutedSel: '[data-lk-audio-muted="true"]'
+            micMutedSel: '[data-lk-audio-muted="true"]',
+            // Received-audio level detection: the app's native speaking
+            // marker does not fire for the load, so the loudest sustained
+            // received audio picks the speaker. Presence of this key turns
+            // the detector on; the values are the LevelDetector defaults.
+            detectorOpts: { takeMs: 500, margin: 1.5, absThr: 0.01, dropMs: 1500 }
         };
     }
 
