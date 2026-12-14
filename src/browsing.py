@@ -12,6 +12,13 @@ from selenium import webdriver
 from selenium.common.exceptions import NoSuchWindowException, WebDriverException
 import rtcstatsTrace
 
+def streamModeEnabled(dualLayout, mirrorStream):
+    """Stream mode gate: the panel mirror is streamed as the slide source
+    (CDP capture + permanent MJPEG pull). PURE: both values are env
+    strings; only "true" enables, and DUAL_SCREEN_LAYOUT is authoritative
+    (MIRROR_STREAM alone does nothing)."""
+    return dualLayout == "true" and mirrorStream == "true"
+
 class Browsing:
     def __init__(self, width, height, config,
                  modName=None, room=None, name=None,
@@ -33,6 +40,15 @@ class Browsing:
         self.readPairingCode = readPairingCode
         self.service = service
         self.chromeOptions = chromeOptions
+        self.streamMode = streamModeEnabled(os.getenv("DUAL_SCREEN_LAYOUT"),
+                                             os.getenv("MIRROR_STREAM"))
+        self.mirrorSpeakerState = None
+        self.mirrorStream = None
+        # Stream mode: the IVR already established the permanent pull + floor
+        # (logo on the 2nd screen), so the floor starts HELD. checkStreamedSlide
+        # then follows the flux (dual screen on / share) to release it back to
+        # mono when there is no content for the 2nd screen.
+        self._streamFloorHeld = self.streamMode
         if os.environ.get('AUDIO_ONLY') == "true":
             self.chromeOptions.add_argument('--headless=new')
             self.chromeOptions.add_argument('--use-fake-ui-for-media-stream')
@@ -187,6 +203,24 @@ class Browsing:
             return "stop" if state.get("stale") else "noop"
         return "start"
 
+    def streamFloorAction(self, state, floorHeld):
+        """Pure decision for the stream-mode floor: the floor FOLLOWS KEY 6
+        (dualScreenOn). Held while the dual screen is on — the 2nd screen then
+        shows the mirror composite (or the share content, which takes over only
+        while key 6 is on — the SlideStreamer is itself gated on dualScreenOn) —
+        and released the moment key 6 is off, so the layout returns to mono even
+        if a share is active. screenShared is a CONTENT variant, not a floor
+        gate: holding the floor on a share while key 6 is off would leave the
+        2nd screen up with no content (the SlideStreamer is torn down), showing
+        the logo. PURE; state carries dualScreenOn and floorHeld is the
+        coordinator's current belief. Returns "request" | "release" | "noop"."""
+        want = bool(state.get("dualScreenOn"))
+        if want and not floorHeld:
+            return "request"
+        if not want and floorHeld:
+            return "release"
+        return "noop"
+
     def manageLayout(self):
         if os.getenv("DUAL_SCREEN_LAYOUT") == "true":
             #if self.dualScreenOn ==True and self.slideSelector == None:
@@ -232,7 +266,8 @@ class Browsing:
                 "screenShared: meeting.screenShareState ? meeting.screenShareState() : false, "
                 "streamedSlide: !!(meeting.slideStreamer && meeting.slideStreamer.currentVideo), "
                 "mirrorOn: !!(meeting.panelMirror && ['running','stale'].indexOf(meeting.panelMirror.state()) >= 0), "
-                "stale: !!(meeting.panelMirror && meeting.panelMirror.isStale()) }")
+                "stale: !!(meeting.panelMirror && meeting.panelMirror.isStale()), "
+                "spkState: meeting.speakerMirror && meeting.speakerMirror.state ? meeting.speakerMirror.state() : null }")
         except NoSuchWindowException:
             print("Chromium window closed", flush=True)
             self.driver = None
@@ -242,6 +277,15 @@ class Browsing:
             return
         action = self.panelMirrorAction(state or {})
         if action == "start":
+            if self.streamMode:
+                # The permanent pull is already up (established in the
+                # IVR); hand the mirror tab its canvas-path config before
+                # it starts. A failure here is logged, not fatal: the
+                # CDP path keeps covering the capture.
+                try:
+                    self.driver.execute_script("meeting.mirrorCfg = arguments[0];", self._mirrorCfg())
+                except WebDriverException as e:
+                    print(f"Error injecting mirror config: {e}", flush=True)
             # The typeof guards keep non-Visio modules (no panelState /
             # startPanelMirror) at "noop" — the mirror is Visio-only today.
             try:
@@ -263,9 +307,27 @@ class Browsing:
                 return
             except WebDriverException as e:
                 print(f"Error stopping panel mirror: {e}", flush=True)
+        if self.streamMode:
+            # Feed the CDP capture loop: on "full" the JS canvas path owns
+            # the frames and the capture holds still.
+            self.mirrorSpeakerState = (state or {}).get("spkState")
+
+    def _mirrorCfg(self):
+        from mirrorStream import parseVidSize, parseIntEnv
+        w, h = parseVidSize(os.getenv("VID_SIZE_SLIDE"))
+        return {"width": w, "height": h, "fill": True,
+                "stream": {"wsUrl": "ws://127.0.0.1:8080/ws",
+                           "fps": parseIntEnv("MIRROR_STREAM_FPS", 25),
+                           "quality": 0.85,
+                           "resMax": w}}
 
     def checkStreamedSlide(self):
         if not self.driver:
+            return
+        if self.streamMode:
+            # The pull is permanent (established in the IVR); the floor
+            # follows the flux (dual screen on / share).
+            self._manageStreamFloor()
             return
         try:
             streamedSlide = self.driver.execute_script("if(meeting.slideStreamer){" \
@@ -292,6 +354,30 @@ class Browsing:
             subprocess.run(['echo "/floorrel" | netcat -q 1 127.0.0.1 5555'], shell=True)
             subprocess.run(['echo "/slidesrc fakevideo,nil,2x2,1,1000" | netcat -q 1 127.0.0.1 5555'], shell=True)
             self.streamedSlide = False
+
+    def _manageStreamFloor(self):
+        """Stream mode: make the floor follow key 6. The slide source is the
+        PERMANENT avformat pull established in the IVR, so we never churn it —
+        we only request/release the BFCP floor. Key 6 on -> floor held (the 2nd
+        screen shows the composite, or the share while it is active); key 6 off
+        -> floor released (the layout returns to mono even if a share is active)."""
+        try:
+            state = self.driver.execute_script(
+                "return meeting && { dualScreenOn: !!meeting.dualScreenOn }")
+        except NoSuchWindowException:
+            print("Chromium window closed", flush=True)
+            self.driver = None
+            return
+        except WebDriverException as e:
+            print(f"Error reading stream floor state: {e}", flush=True)
+            return
+        action = self.streamFloorAction(state or {}, self._streamFloorHeld)
+        if action == "request":
+            subprocess.run(['echo "/floorreq" | netcat -q 1 127.0.0.1 5555'], shell=True)
+            self._streamFloorHeld = True
+        elif action == "release":
+            subprocess.run(['echo "/floorrel" | netcat -q 1 127.0.0.1 5555'], shell=True)
+            self._streamFloorHeld = False
 
     def interact(self):
         try:
@@ -333,6 +419,15 @@ class Browsing:
                 command_executor="http://127.0.0.1:9515",
                 options=self.chromeOptions
             )
+            if self.streamMode:
+                from mirrorStream import MirrorStream, parseVidSize, parseIntEnv
+                w, h = parseVidSize(os.getenv("VID_SIZE_SLIDE"))
+                self.mirrorStream = MirrorStream(
+                    cdpPort=parseIntEnv("MIRROR_CDP_PORT", 9333),
+                    wsUrl="ws://127.0.0.1:8080/ws",
+                    width=w, height=h,
+                    stateGet=lambda: self.mirrorSpeakerState)
+                self.mirrorStream.start()
             self.loadPage()
             self.join()
             while True:
@@ -372,6 +467,13 @@ class Browsing:
 
     def stop(self):
         try:
+            if self.mirrorStream:
+                self.mirrorStream.stop()
+            if self.streamMode:
+                # The pull was permanent (floorreq in the IVR); the floor
+                # follows the flux — release it with the meeting.
+                subprocess.run(['echo "/floorrel" | netcat -q 1 127.0.0.1 5555'], shell=True)
+                self._streamFloorHeld = False
             self.room={}
             self.name=''
             if self.driver:

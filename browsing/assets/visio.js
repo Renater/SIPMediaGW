@@ -10,18 +10,19 @@ class Visio extends UIHelper{
         this.passwordPrompt = JSON.parse(prompts)[lang]['password'];
         this.slideSelector = "video.lk-participant-media-video[data-lk-source='screen_share']";
         this.dualScreenOn = dualScreenOn.toLowerCase() == 'true';
-        // Speaker-video overlay (key 7): the live tile selectors
+        // Speaker-video overlay (key 7): the live tile selectors.
         // The app sets data-lk-audio-muted on the tile itself;
-        // the red badge rendered over it is a lagging decoration of the same state, 
+        // the red badge rendered over it is a lagging decoration of the same state,
         // not a reliable marker.
         this.speakerSelectors = {
             tileSel: ".lk-participant-tile",
             cameraSel: "video.lk-participant-media-video[data-lk-source='camera']",
             micMutedSel: '[data-lk-audio-muted="true"]',
-            // Received-audio level detection: the app's native speaking
-            // marker does not fire for the load, so the loudest sustained
-            // received audio picks the speaker. Presence of this key turns
-            // the detector on; the values are the LevelDetector defaults.
+            // Received-audio level detection (the app's
+            // native speaking marker does not fire for the load, so the
+            // loudest sustained received audio picks the speaker).
+            // Presence of this key turns the detector on; the values are
+            // the LevelDetector defaults.
             detectorOpts: { takeMs: 500, margin: 1.5, absThr: 0.01, dropMs: 1500 }
         };
     }
@@ -159,7 +160,8 @@ class Visio extends UIHelper{
     pinSlide() {
         let succeeded = this._togglePin('pin');
         if (succeeded){
-            document.getElementById("slide-streamer-force-style")?.remove();
+            const forceStyle = document.getElementById("slide-streamer-force-style");
+            if (forceStyle) forceStyle.remove();
         }
         return succeeded;
     }
@@ -296,12 +298,19 @@ class Visio extends UIHelper{
         if (!this.dualScreenOn) {
             return false;
         }
+        // Gateway-injected mirror config (absent in dev — cfg = {} keeps
+        // today's behavior: the fixed dual layout, speaker overlay off,
+        // no stream).
+        const cfg = this.mirrorCfg || {};
         if (!this.panelMirror) {
             // Dual mode: the mirror shows chat and participants side by
             // side and a 1 Hz pump inside the mirror keeps both fresh by
             // flipping which panel the app has mounted (it only ever
             // clicks the OPEN button of a panel, so it cannot close one).
-            this.panelMirror = new PanelMirror('.lk-video-conference aside', {
+            // The gateway may give the mirror an explicit size and fill:
+            // then the columns flex to fill the whole window (stream
+            // mode) instead of the fixed 740px layout.
+            const pmOpts = {
                 panels: [
                     { name: 'chat',
                       openBtn: 'button[data-attr*="controls-chat-closed"]',
@@ -310,16 +319,25 @@ class Visio extends UIHelper{
                       openBtn: 'button[data-attr*="controls-participants-closed"]',
                       isOpen: () => !!document.querySelector('[data-attr="controls-participants-open"]') }
                 ]
-            });
+            };
+            if (cfg.width) pmOpts.width = cfg.width;
+            if (cfg.height) pmOpts.height = cfg.height;
+            if (cfg.fill) pmOpts.fill = true;
+            this.panelMirror = new PanelMirror('.lk-video-conference aside', pmOpts);
         }
         const started = this.panelMirror.start();
         if (started) {
             this.panelMirror.applyExtraction(true);
             // The key-7 speaker-video overlay shares the mirror tab.
             if (!this.speakerMirror) {
+                const spkOpts = Object.assign({}, this.speakerSelectors);
+                if (cfg.stream) spkOpts.stream = cfg.stream;
                 this.speakerMirror = new SpeakerMirror(this.panelMirror.tab(),
-                    this.speakerSelectors);
+                    spkOpts);
                 this.speakerMirror.start();
+                // Stream mode: the overlay auto-starts in the 'small'
+                // state — the mirrored view carries the stream.
+                if (cfg.stream) this.speakerMirror.setState('small');
             }
         }
         return started;
@@ -339,6 +357,9 @@ class Visio extends UIHelper{
             this.panelMirror.applyExtraction(on);
         }
     }
+    _mirrorRunning() {
+        return this.panelMirror && this.panelMirror.state() === 'running';
+    }
     panelState() {
         // Visio's side panels (chat, participants, info) carry a data-attr
         // suffixed -closed or -open, and are mutually exclusive: opening one
@@ -349,15 +370,60 @@ class Visio extends UIHelper{
         // The meeting tools panel (toggle-tools) is left out: its data-attr is
         // the same whether it is open or closed, so its state cannot be
         // observed this way.
+        //
+        // Dual screen: while the mirror runs, the mirror COLUMNS are the
+        // reported state (stable — the pump cycles the app's mounted panel
+        // and it is not the user's state), plus participantsMore for the
+        // tablet's paging button. The field is ABSENT without the mirror:
+        // its presence is the multi-platform guard for the dedicated
+        // participants commands.
         const open = (name) =>
             document.querySelector('[data-attr="controls-' + name + '-open"]') !== null;
-        return {
-            chat: open('chat'),
-            participants: open('participants'),
+        const base = {
             info: open('info'),
             handRaised:
                 document.querySelector('[data-attr="controls-hand-lower"]') !== null
         };
+        if (this._mirrorRunning()) {
+            return Object.assign(base, {
+                chat: this.panelMirror.isEnabled('chat'),
+                participants: this.panelMirror.isEnabled('participants'),
+                participantsMore: this.panelMirror.participantsMore()
+            });
+        }
+        // Mono: the app drives the panels, as always.
+        return Object.assign(base, {
+            chat: open('chat'),
+            participants: open('participants')
+        });
+    }
+    /**
+     * The tablet's real on/off for the participants column. While the
+     * mirror runs it sets the column directly (instant, from any scroll
+     * position). Without it the app panel is opened/closed in the
+     * requested direction — a defensive fallback for the rare race where
+     * the mirror stops between the page's decision and command execution.
+     */
+    participantsSet(on) {
+        if (this._mirrorRunning()) {
+            this.panelMirror.setEnabled('participants', !!on);
+            return true;
+        }
+        const sel = on
+            ? 'button[data-attr*="controls-participants-closed"]'
+            : 'button[data-attr="controls-participants-open"]';
+        const b = document.querySelector(sel);
+        if (b) { b.click(); return true; }
+        return false;   // already in the requested state
+    }
+    /**
+     * One viewport down on the participants column (the tablet's "scroll
+     * down" button). Never closes the column — unlike the key-5 cycle.
+     * No-op (false) without the mirror.
+     */
+    participantsPage() {
+        if (!this._mirrorRunning()) return false;
+        return this.panelMirror.pageDown();
     }
     interact(key) {
         // 7 is the speaker-video overlay (see below) — the reactions

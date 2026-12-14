@@ -86,7 +86,8 @@ RUN pip3 install --no-cache-dir --upgrade pip
 RUN pip3 install --no-cache-dir selenium requests \
                                 pynetstring psutil \
                                 qrcode pillow \
-                                aiohttp
+                                aiohttp \
+                                websocket-client
 
 COPY entrypoint.sh /var/
 COPY pulseaudio/init.sh /var/pulseaudio_init.sh

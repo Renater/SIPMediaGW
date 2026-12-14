@@ -175,6 +175,12 @@ class SpeakerMirror {
         // speaker tile in the MAIN document.
         this.nameSel = options.nameSel
             || '.lk-tile-name, [class*="participant-name"], [data-lk-participant-name]';
+        // The optional stream mode (absent in dev: zero behavior change).
+        // While the state is 'full', the current speaker's video is
+        // captured to a canvas and pushed as JPEG frames over a
+        // WebSocket to the local MJPEG bridge (cfg.wsUrl, fps, quality,
+        // resMax).
+        this.stream = options.stream || null;
         // The level detector is ON only when the deployment opts in
         // (detectorOpts present); otherwise the legacy first-unmuted
         // rule runs unchanged.
@@ -195,6 +201,7 @@ class SpeakerMirror {
         this._remoteStream = null;
         this._timer = null;
         this._current = null;      // { tile, video, track } | null
+        this._stream = null;       // { video, ws, timer, canvas, _w, _h } | null
         this._handshakes = 0;
         this._handshaking = false;
         this._forced = new Set();  // main-doc videos carrying data-sm-force
@@ -219,9 +226,22 @@ class SpeakerMirror {
         return this._state;
     }
 
+    /**
+     * Set the overlay state directly: 'off' | 'small' | 'full'. Any
+     * other value is a no-op (returns null). Returns the new state.
+     */
+    setState(state) {
+        if (state !== 'off' && state !== 'small' && state !== 'full')
+            return null;
+        this._state = state;
+        this._applyState();
+        return this._state;
+    }
+
     /** Idempotent: stop the watcher, close both pcs, remove the overlay. */
     destroy() {
         if (this._timer) { clearInterval(this._timer); this._timer = null; }
+        this._stopStream();
         if (this._pc) { try { this._pc.close(); } catch (e) { /* already gone */ } this._pc = null; }
         if (this._mirrorPc) { try { this._mirrorPc.close(); } catch (e) { /* already gone */ } this._mirrorPc = null; }
         this._sender = null;
@@ -662,11 +682,13 @@ class SpeakerMirror {
         if (this._state === 'off') {
             this._detach();
             this._syncForce();     // leaving 'full' clears immediately
+            this._syncStream();
             return;
         }
         o.classList.add(this._state);
         this._tick();              // do not wait for the next watcher tick
         this._syncForce();         // entering 'full' forces immediately
+        this._syncStream();
     }
 
     /** Re-resolve the speaker and attach/detach as needed. */
@@ -702,6 +724,7 @@ class SpeakerMirror {
             if (nm.textContent !== name) nm.textContent = name;
         }
         this._syncForce();
+        this._syncStream();
     }
 
     _attach(track) {
@@ -816,6 +839,88 @@ class SpeakerMirror {
             if (v !== want) this._unforceVideo(v);
         if (want) this._forceVideo(want);
         else this._clearForceStyle();
+    }
+
+    /**
+     * The single decision point for the stream mode (the stream option
+     * absent: a no-op). While the state is 'full' and a speaker with a
+     * video exists, exactly that speaker's video is streamed; otherwise
+     * nothing is. Re-run on every state change and tick, so the stream
+     * follows the speaker and starts/stops with the state.
+     */
+    _syncStream() {
+        if (!this.stream) return;
+        const want = (this._state === 'full' && this._current
+            && this._current.video) ? this._current.video : null;
+        if (want === null) { this._stopStream(); return; }
+        if (this._stream && this._stream.video === want) return;
+        this._stopStream();
+        this._startStream(want);
+    }
+
+    /**
+     * Start capturing `video` to a canvas and pushing JPEG frames over
+     * a WebSocket (cfg.wsUrl). The canvas is resized to the source's
+     * intrinsic size scaled down to resMax (even dimensions, min 2). A
+     * frame that races a stop is dropped (this._stream may point at a
+     * different capture by the time the async blob resolves).
+     */
+    _startStream(video) {
+        const cfg = this.stream;
+        const ws = new WebSocket(cfg.wsUrl);
+        ws.binaryType = 'arraybuffer';
+        const stream = { video: video, ws: ws, timer: null,
+                         canvas: null, _w: 0, _h: 0 };
+        this._stream = stream;
+        const capture = () => {
+            if (ws.readyState !== WebSocket.OPEN) return;
+            const srcW = video.videoWidth;
+            const srcH = video.videoHeight;
+            if (!srcW || !srcH) return;        // no data yet
+            // (Re)create the canvas when the target size changed: the
+            // source's intrinsic size scaled down to resMax, even
+            // dimensions (min 2).
+            const k = Math.min(1, (cfg.resMax || 1280) / Math.max(srcW, srcH));
+            const w = Math.max(2, Math.floor(srcW * k / 2) * 2);
+            const h = Math.max(2, Math.floor(srcH * k / 2) * 2);
+            if (stream._w !== w || stream._h !== h) {
+                stream._w = w;
+                stream._h = h;
+                const c = document.createElement('canvas');
+                c.width = w;
+                c.height = h;
+                stream.canvas = c;
+            }
+            try {
+                stream.canvas.getContext('2d').drawImage(video, 0, 0, w, h);
+            } catch (e) { /* not ready yet */ }
+            stream.canvas.toBlob(blob => {
+                if (!blob) return;
+                blob.arrayBuffer().then(buf => {
+                    if (this._stream === stream
+                        && ws.readyState === WebSocket.OPEN)
+                        ws.send(buf);
+                }, () => { /* the blob is gone: skip the frame */ });
+            }, 'image/jpeg', cfg.quality !== undefined ? cfg.quality : 0.85);
+        };
+        ws.onopen = () => {
+            stream.timer = setInterval(capture,
+                Math.max(20, Math.floor(1000 / (cfg.fps || 25))));
+        };
+        ws.onclose = () => {
+            // A dead socket (or a dropped connection) ends this capture;
+            // the next _syncStream tick restarts it (a reconnect).
+            if (this._stream === stream) this._stopStream();
+        };
+    }
+
+    /** Stop the stream capture (idempotent; a no-op without one). */
+    _stopStream() {
+        if (!this._stream) return;
+        const s = this._stream;
+        this._stream = null;
+        if (s.timer) { clearInterval(s.timer); s.timer = null; }
+        try { s.ws.close(); } catch (e) { /* already closed */ }
     }
 
     /**

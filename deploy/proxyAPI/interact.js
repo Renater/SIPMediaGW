@@ -38,6 +38,7 @@ const TEXTS = {
     captureNone: 'Aucun contenu partag\u00e9 \u00e0 capturer pour le moment.',
     captureWaiting: 'Aucun \u00e9cran partag\u00e9 pour le moment',
     dualWaiting: 'Disponible pendant un partage d\u2019\u00e9cran',
+    participantsScroll: 'D\u00e9filer la liste des participants',
     captureFail: 'La capture a \u00e9chou\u00e9.',
     slideTitle: 'Capture de l\u2019\u00e9cran partag\u00e9',
     slideDownload: 'T\u00e9l\u00e9charger',
@@ -76,6 +77,7 @@ const TEXTS = {
     captureNone: 'Nothing is being shared to capture right now.',
     captureWaiting: 'No screen is being shared',
     dualWaiting: 'Available while a screen is shared',
+    participantsScroll: 'Scroll the participants list',
     captureFail: 'The capture failed.',
     slideTitle: 'Shared screen capture',
     slideDownload: 'Download',
@@ -892,6 +894,25 @@ function paintCapture() {
   if (hint) hint.textContent = none ? t.captureWaiting : t.captureHint;
 }
 
+// The dedicated participants commands exist only while the dual mirror
+// reports the paging field: its presence is the capability signal. Every
+// other connector (and visio without the mirror) stays on DTMF 5.
+const dedicatedParticipants = (ui) =>
+  ui && ui.panels && typeof ui.panels.participantsMore === 'boolean';
+
+// The scroll-down button shows only while the participants column is on
+// AND the list spans more than one page; never in mono (field absent).
+function paintParticipantsPaging() {
+  const sw = document.querySelector('.ctrl__switch[data-icon="participants_icon"]');
+  const row = sw && sw.closest('.ctrl');
+  const btn = row && row.querySelector('.ctrl__pagedown');
+  if (!btn) return;
+  const on = ctrlState && ctrlState.panels &&
+    ctrlState.panels.participants === true &&
+    ctrlState.panels.participantsMore === true;
+  btn.hidden = !on;
+}
+
 // Same rule for the dual screen switch: it only changes what a share looks like
 // in the room, so with nothing shared it is greyed and says when it will work.
 function paintDualAvailability() {
@@ -930,6 +951,7 @@ async function syncCtrlState(force = false) {
     paintCtrlRow(sw.closest('.ctrl'), icon, on);
   });
   paintDualAvailability();
+  paintParticipantsPaging();
 }
 
 // After a switch is pressed, the far side can take a moment to apply it.
@@ -990,11 +1012,10 @@ async function renderMenuOptions() {
   // until the room details next change.
   showInCall(!!(roomName || roomUri));
 
-  // Reactions ride on the same command set as the switches: a connector that
-  // reports its state is one that implements them. There is no capability list
-  // to ask, so their presence follows from that rather than from a guess.
+  // A connector that reports its state draws the reaction row, unless
+  // uiState() says it has no reactions.
   const reactionRow = $('reactions');
-  reactionRow.hidden = !ctrlState;
+  reactionRow.hidden = !ctrlState || ctrlState.reactions === false;
   if (ctrlState && !reactionRow.childElementCount) {
     for (const [name, glyph] of REACTIONS) {
       const btn = document.createElement('button');
@@ -1043,11 +1064,37 @@ async function renderMenuOptions() {
       sw.addEventListener('change', async () => {
         const want = sw.checked;
         ctrlHoldUntil = Date.now() + 5000;
-        await sendKey(opt.dtmf);
+        if (icon === 'participants_icon' && dedicatedParticipants(ctrlState)) {
+          // Dual mirror running: a real on/off on the mirror column, not the
+          // key-5 cycle (whose "off" would page to the bottom of the list).
+          await sendCommand('participantsSet', want ? 'on' : 'off', { startPolling: false });
+        } else {
+          await sendKey(opt.dtmf);
+        }
         await syncCtrlStateExpecting(icon, want);
       });
 
       row.appendChild(sw);
+      // The scroll-down button: one viewport on the participants column.
+      // Rendered only for the participants row; hidden until the state says
+      // the list spans more than one page (paintParticipantsPaging).
+      if (icon === 'participants_icon') {
+        const pageBtn = document.createElement('button');
+        pageBtn.type = 'button';
+        pageBtn.className = 'ctrl__pagedown';
+        pageBtn.hidden = true;
+        pageBtn.setAttribute('aria-label', TEXTS[currentLang].participantsScroll);
+        pageBtn.setAttribute('data-tip', TEXTS[currentLang].participantsScroll);
+        pageBtn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.6 5.4 9l1.4-1.4 5.2 5.2 5.2-5.2L18.6 9z"/></svg>';
+        pageBtn.addEventListener('click', async (e) => {
+          // Inside the row's <label>: without this the click would also
+          // toggle the participants checkbox.
+          e.preventDefault();
+          await sendCommand('participantsPage', '', { startPolling: false });
+          await syncCtrlState(true);
+        });
+        row.appendChild(pageBtn);
+      }
       list.appendChild(row);
     } else {
       const btn = document.createElement('button');
@@ -1066,6 +1113,7 @@ async function renderMenuOptions() {
   // The chat row sits under the commands rather than among them: typing a
   // message is a different gesture from pressing a control.
   paintDualAvailability();
+  paintParticipantsPaging();
   const chatRow = $('chat-row');
   chatRow.hidden = !hasChat;
   if (hasChat) {

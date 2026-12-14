@@ -538,6 +538,26 @@ class DockerGateway:
                 microphoneState
             )
             return {"ack": True, "microphone": microphoneState}
+        elif payload['command'] == 'participantsSet':
+            state = payload.get('param1')
+            if state not in ('on', 'off'):
+                raise ValueError("participantsSet param1 must be 'on' or 'off'")
+            ok = self.executeInExistingChromeSession(
+                gwId,
+                "return (window.meeting && window.meeting.participantsSet) ? "
+                "window.meeting.participantsSet(arguments[0] === 'on') : false;",
+                state
+            )
+            if not ok:
+                raise ValueError("participantsSet failed or not supported by this connector")
+            return {"ack": True, "participantsSet": state}
+        elif payload['command'] == 'participantsPage':
+            ok = self.executeInExistingChromeSession(
+                gwId,
+                "return (window.meeting && window.meeting.participantsPage) ? "
+                "window.meeting.participantsPage() : false;"
+            )
+            return {"ack": True, "participantsPage": ok}
         elif payload['command'] == 'displayName':
             # safe read of optional param1
             default = payload.get('param1', None)

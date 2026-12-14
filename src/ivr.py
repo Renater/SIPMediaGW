@@ -57,6 +57,13 @@ class IVR:
         self.chromeOptions.add_experimental_option("excludeSwitches", ['enable-automation', 'test-type'])
         self.chromeOptions.add_experimental_option('prefs',{'profile.default_content_setting_values.media_stream_mic':1,
                                                             'profile.default_content_setting_values.media_stream_camera':1})
+        self.streamMode = (os.environ.get("DUAL_SCREEN_LAYOUT") == "true"
+                           and os.environ.get("MIRROR_STREAM") == "true")
+        if self.streamMode:
+            # The meeting chromium (re-created from these same options in
+            # attend()) is what the CDP capture loop attaches to.
+            self.chromeOptions.add_argument(
+                '--remote-debugging-port=' + os.environ.get("MIRROR_CDP_PORT", "9333"))
         try:
             policyFile = "/etc/opt/chrome/policies/managed/managed_policies.json"
             os.makedirs(os.path.dirname(policyFile), exist_ok=True)
@@ -240,8 +247,25 @@ class IVR:
         if self.browsingObj and self.browsingObj.joined:
             self.userInputs.put('s' if shown else 'q')
 
+    def _establishSlidePull(self):
+        """The permanent MJPEG pull + its floor, established during the
+        IVR: the slide screen shows the bridge's logo fallback until the
+        first real frame arrives (the mirror composite once the meeting
+        starts)."""
+        from mirrorStream import slidePullCommand, parseVidSize, parseIntEnv
+        # Normalize like the capture path: a malformed VID_SIZE_SLIDE must
+        # fall back to the default, not reach avformat raw and mismatch the
+        # capture window.
+        w, h = parseVidSize(os.getenv("VID_SIZE_SLIDE"))
+        res = "%dx%d" % (w, h)
+        cmd = slidePullCommand(True, res, parseIntEnv("MJPEG_FPS", 25))
+        subprocess.run(['echo "' + cmd + '" | netcat -q 1 127.0.0.1 5555'], shell=True)
+        subprocess.run(['echo "/floorreq" | netcat -q 1 127.0.0.1 5555'], shell=True)
+
     def run(self):
         self.launchBrowser()
+        if self.streamMode and self.driver:
+            self._establishSlidePull()
         try:
             browsingName, room = self.prompt()
             self.roomName = room['roomName'] if room and 'roomName' in room else ''

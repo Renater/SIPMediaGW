@@ -76,6 +76,30 @@ button.ctrl:focus-visible { outline: 2px solid var(--bf); outline-offset: 2px; }
 .ctrl__switch:checked::after { background: #fff; transform: translateX(1rem); }
 .ctrl__switch:focus-visible { outline: 2px solid var(--bf); outline-offset: 2px; }
 
+/* The participants scroll-down: one viewport on the list, after the
+   switch. Hidden by the state until the list spans more than one page. */
+.ctrl__pagedown {
+  flex: none;
+  width: 1.8rem;
+  height: 1.8rem;
+  margin: 0;
+  margin-left: .15rem;
+  border: 0;
+  border-radius: .45rem;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ctrl__pagedown:hover { box-shadow: inset 0 0 0 1.5px var(--bf); color: var(--txt); }
+.ctrl__pagedown:focus-visible { outline: 2px solid var(--bf); outline-offset: 2px; }
+.ctrl__pagedown svg { width: 1.1rem; height: 1.1rem; fill: currentColor; }
+.ctrl__pagedown[hidden] { display: none; }
+
 /* The conference being driven, on its platform */
 .chosen__room { font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
 .chosen__room::before { content: "\2014"; margin-right: .35rem; }
