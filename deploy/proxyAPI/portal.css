@@ -65,6 +65,11 @@ body{padding:0;background:var(--surface)}
 .hero-title{font-size:2.3rem;line-height:1.12;margin:0;max-width:44rem;text-align:left;text-wrap:balance;font-weight:800}
 .hero-title em{font-style:normal;font-weight:600;color:var(--bf)}
 .lead{color:var(--muted);margin:.65rem 0 0;max-width:46rem;font-size:.95rem}
+/* The branding's SIP URI, right under the lead. [hidden] has to win over
+   display:flex; the URI itself stands out and wraps on narrow screens. */
+.sip-uri{display:flex;flex-wrap:wrap;align-items:baseline;gap:.35em;margin:.55rem 0 0;max-width:46rem;color:var(--muted);font-size:.875rem}
+.sip-uri[hidden]{display:none}
+.sip-uri code{color:var(--txt);font-weight:600;word-break:break-all}
 
 /* ---------- The diagram: any room -> SIPMediaGW -> any meeting ----------
    As HTML rather than an external SVG, so every word is translatable like the

@@ -3,7 +3,12 @@
 const BRAND = {
   name: 'SIPMediaGW',
   tagline: '',
-  logo: '/favicon/favicon.svg',                       // e.g. '/pairing/static/logo.svg'; empty hides it
+  logo: '/favicon/logo.svg',                       // e.g. '/pairing/static/logo.svg'; empty hides it
+
+  // The SIP URI shown on the portal, just after the lead sentence, so a room
+  // knows what to dial. Empty hides the line; a deployment sets its own,
+  // e.g. 'sip:9@service.example.org'.
+  sipUri: '',
 
   // The pairing page's footer link: the service's presentation, the portal.
   // The pure documentation stays one step away, in the portal's own footer.

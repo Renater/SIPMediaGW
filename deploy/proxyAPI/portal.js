@@ -21,6 +21,7 @@
       title: 'Le service',
       eyebrow: 'Connecteur de salles universel',
       lead: "Vos salles de réunion rejoignent toutes les plateformes de visioconférence, en toute simplicité et en toute sécurité.",
+      sipUriLabel: "Connectez-vous via l'URI SIP :",
       capRoom: "N'importe quelle salle",
       capMeeting: "N'importe quelle réunion",
       sip: 'et tout terminal SIP',
@@ -41,6 +42,7 @@
       title: 'The service',
       eyebrow: 'Universal room connector',
       lead: 'Your meeting rooms join every videoconference platform, simply and securely.',
+      sipUriLabel: 'Connect using the SIP URI:',
       capRoom: 'Any room',
       capMeeting: 'Any meeting',
       sip: 'and any SIP endpoint',
@@ -78,6 +80,15 @@
   if (gwLogo && typeof BRAND !== 'undefined' && BRAND.logo) {
     gwLogo.src = BRAND.logo;
     gwLogo.alt = brandName;
+  }
+
+  // The SIP URI is branding too: same pattern as the gateway's name and logo,
+  // filled here because brand.js ran before this page's markup existed.
+  const sipUri = ((typeof BRAND !== 'undefined' && BRAND.sipUri) || '').trim();
+  const sipUriLine = document.getElementById('sip-uri');
+  if (sipUri && sipUriLine) {
+    document.getElementById('brand-sip-uri').textContent = sipUri;
+    sipUriLine.hidden = false;
   }
 
   const applyLang = (l) => {

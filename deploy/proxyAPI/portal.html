@@ -58,6 +58,13 @@ try {
          keeps the accent, as the old headline's second line did. -->
     <h1 class="hero-title" id="hero-title"><span id="hero-brand">SIPMediaGW</span><br><em data-i18n="eyebrow">Connecteur de salles universel</em></h1>
     <p class="lead" data-i18n="lead">Vos salles de visioconférence rejoignent toutes les plateformes de réunion, en toute simplicité et en toute sécurité.</p>
+    <!-- The SIP URI to dial, from BRAND.sipUri: brand.js ran in <head>, before
+         this markup existed, so portal.js fills it and hides the line when the
+         branding defines no URI. -->
+    <p class="sip-uri" id="sip-uri" hidden>
+      <span data-i18n="sipUriLabel">Connectez-vous via l'URI SIP :</span>
+      <code id="brand-sip-uri"></code>
+    </p>
 
     <!-- "Any room -> SIPMediaGW -> any meeting", as HTML so every word is
          translatable like the rest of the page. Laid out at a fixed 764px
