@@ -22,10 +22,10 @@ FIXTURE = json.loads((Path(__file__).resolve().parent / "fixtures" / "admin_stat
 
 # What proxy.py's adminStatus() writes for every gateway (gwFields + state + pairing_code).
 PROXY_KEYS = {"gateway", "type", "status", "state", "room", "media_duration", "transcript_progress",
-              "browsing", "peer_uri", "peer_name", "call_started", "pairing_code"}
+              "browsing", "peer_uri", "peer_name", "call_started", "pairing_code", "call_id"}
 # What the Manager hands to the sampler and the route, per gateway.
 MANAGER_KEYS = {"state", "gw_id", "ip", "type", "status", "room", "browsing", "peer_uri", "peer_name",
-                "call_started", "call_seconds", "transcript_progress", "pairing_code"}
+                "call_started", "call_seconds", "transcript_progress", "pairing_code", "call_id"}
 STATES = {"free", "idle", "ivr", "call", "gone", "other"}
 
 

@@ -11,7 +11,8 @@
     "peer_uri": "sip:room12@sip.sample.org",
     "peer_name": "Room 12",
     "call_started": "2026-09-24T08:20:48Z",
-    "pairing_code": null
+    "pairing_code": null,
+    "call_id": "0c6ef5fa6c3717f083070d0c75522730"
   },
   "gw2": {
     "gateway": "192.0.2.22:9515",
@@ -25,7 +26,8 @@
     "peer_uri": "sip:hall@sip.sample.org",
     "peer_name": null,
     "call_started": "2026-09-24T08:21:03Z",
-    "pairing_code": "482913"
+    "pairing_code": "482913",
+    "call_id": "6449a77be696fd1a97ba5c0f47753e36"
   },
   "gw3": {
     "gateway": "192.0.2.23:9515",
@@ -39,7 +41,8 @@
     "peer_uri": null,
     "peer_name": null,
     "call_started": null,
-    "pairing_code": null
+    "pairing_code": null,
+    "call_id": null
   },
   "gw4": {
     "gateway": "192.0.2.24:9515",
@@ -53,7 +56,8 @@
     "peer_uri": null,
     "peer_name": null,
     "call_started": null,
-    "pairing_code": null
+    "pairing_code": null,
+    "call_id": null
   },
   "gw5": {
     "gateway": "192.0.2.25:9515",
@@ -67,7 +71,8 @@
     "peer_uri": null,
     "peer_name": null,
     "call_started": null,
-    "pairing_code": null
+    "pairing_code": null,
+    "call_id": "0c6ef5fa6c3717f083070d0c75522730"
   },
   "gw6": {
     "gateway": "192.0.2.26:9515",
@@ -81,7 +86,8 @@
     "peer_uri": null,
     "peer_name": null,
     "call_started": null,
-    "pairing_code": null
+    "pairing_code": null,
+    "call_id": null
   },
   "gw7": {
     "gateway": "192.0.2.27:9515",
@@ -95,6 +101,7 @@
     "peer_uri": "None",
     "peer_name": "None",
     "call_started": "None",
-    "pairing_code": null
+    "pairing_code": null,
+    "call_id": null
   }
 }

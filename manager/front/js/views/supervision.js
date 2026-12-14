@@ -54,8 +54,9 @@ function render() {
     // Only a gateway on a call has anything to pilot, whether it sits in the
     // IVR or in a conference. Listing the states that do rather than those
     // that do not keeps a new state from silently getting the button.
-    const control = ((gateway.state === 'call' || gateway.state === 'ivr') && interactUrl)
-      ? `<a class="btn" href="${esc(interactUrl)}?gwId=${encodeURIComponent(gateway.gw_id)}" target="_blank" rel="noopener">${esc(t().control)}</a>`
+    // The remote control takes the id of the call, not the gateway's.
+    const control = ((gateway.state === 'call' || gateway.state === 'ivr') && interactUrl && gateway.call_id)
+      ? `<a class="btn" href="${esc(interactUrl)}?gwId=${encodeURIComponent(gateway.call_id)}" target="_blank" rel="noopener">${esc(t().control)}</a>`
       : '';
     // Searched by calling endpoint, not by Call-ID: the result may hold
     // several calls, hence a label and a tooltip distinct from the exact link.

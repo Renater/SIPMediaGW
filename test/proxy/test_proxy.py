@@ -1,11 +1,14 @@
 import asyncio
 import json
+import re
 import os
 import sys
 import pytest
 from unittest.mock import Mock, patch, MagicMock, AsyncMock, mock_open
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
+from fake_redis import DictRedis
+
 from deploy.proxyAPI import proxy
 
 pytestmark = pytest.mark.usefixtures("disable_proxy_monitor_gateways")
@@ -101,12 +104,16 @@ def test_updateProgressInfo_updates_redis_mapping(redis_mock):
     assert redis_mock.set.call_count == 1
     key, raw = redis_mock.set.call_args[0]
     assert key == "gateway:gw1"
-    assert json.loads(raw) == {
+    written = json.loads(raw)
+    call_id = written.pop("call_id")
+    assert re.fullmatch(r"[0-9a-f]{32}", call_id) and written.pop("call_for") == ""
+    assert written == {
         "gw_ip": "1.2.3.4", "gw_state": "started", "gw_type": "media",
         "room": "room1", "physical_room": "Salle 2.14", "start_time": "00:00:00", "media_duration": "00:05:30",
         "transcript_progress": "50%", "browsing": "JITSI",
         "peer_uri": None, "peer_name": None, "call_started": None,
     }
+    redis_mock.setex.assert_called_once_with(f"call:{call_id}", proxy.callIdTtl, "gw1")
 
 
 def test_getGatewayStatusFromRedis_returns_status(redis_mock):
@@ -170,7 +177,8 @@ def test_adminStatus_returns_gateways_with_admin_token(client, redis_mock):
             "peer_uri": None,
             "peer_name": None,
             "call_started": None,
-            "pairing_code": None
+            "pairing_code": None,
+            "call_id": None
         }
     }
 
@@ -331,22 +339,21 @@ def test_interact_gateway_not_found(client, redis_mock):
     assert response.headers["location"] == "/pairing"
 
 
-def test_interact_successful_proxy(client, redis_mock):
-    redis_mock.get.return_value = "{\"gw_ip\": \"1.2.3.4\", \"gw_state\": \"started\", \"gw_type\": \"media\", \"room\": \"room\", \"start_time\": \"start\", \"media_duration\": \"0\", \"transcript_progress\": \"0\", \"browsing\": null}"
-
-    mock_response = Mock()
-    mock_response.content = b"<html>Test</html>"
-    mock_response.status_code = 200
-    mock_response.headers = {"content-type": "text/html"}
-
-    with patch.object(proxy, 'redisClient', redis_mock), \
-        patch('deploy.proxyAPI.proxy.proxyToGateway') as mock_proxy, \
+def test_interact_serves_the_remote_for_the_call(client):
+    with patch.object(proxy, 'redisClient', in_a_call()), \
         patch.object(proxy, 'monitorGateways', return_value=None):
-        
-        mock_proxy.return_value = mock_response       
-        response = client.get("/interact?gw_id=gw1")
+        response = client.get("/interact?gwId=c1", follow_redirects=False)
 
     assert response.status_code == 200
+    assert 'id="screen-controls"' in response.text
+
+
+def test_interact_sends_the_gateway_id_alone_to_pairing(client):
+    with patch.object(proxy, 'redisClient', in_a_call()), \
+        patch.object(proxy, 'monitorGateways', return_value=None):
+        response = client.get("/interact?gwId=gw1", follow_redirects=False)
+
+    assert response.status_code == 302 and response.headers["location"] == "/pairing"
 
 
 # ----------------------- proxyToGateway Function ============
@@ -625,15 +632,30 @@ def test_status_gateway_missing_parameters(client):
     assert response.json()["error"]["detail"] == "Missing 'gw_id' parameter"
 
 
-def test_status_gateway_by_gw_id(client, redis_mock):
-    redis_mock.get.return_value = "{\"gw_ip\": \"1.2.3.4\", \"gw_state\": \"started\", \"gw_type\": \"media\", \"room\": \"room\", \"start_time\": \"start\", \"media_duration\": \"00:05:30\", \"transcript_progress\": \"60%\", \"browsing\": \"ROOM\"}"
+def in_a_call(gw_type="media", **fields):
+    entry = {"gw_ip": "1.2.3.4", "gw_state": "started", "gw_type": gw_type, "room": "room", "start_time": "start",
+             "media_duration": "00:05:30", "transcript_progress": "60%", "browsing": "ROOM",
+             "call_id": "c1", "call_for": "", **fields}
+    return DictRedis({"gateway:gw1": json.dumps(entry), "call:c1": "gw1"})
 
-    with patch.object(proxy, 'redisClient', redis_mock), \
+
+def test_status_gateway_by_call_id(client):
+    with patch.object(proxy, 'redisClient', in_a_call()), \
         patch.object(proxy, 'monitorGateways', new=AsyncMock(return_value=None)):
-        response = client.get("/status?gw_id=gw1")
+        response = client.get("/status?gw_id=c1")
 
     assert response.status_code == 200
-    assert response.json()["data"]["gw_id"] == "gw1"
+    assert response.json()["data"]["gw_id"] == "c1"
+
+
+def test_status_gateway_by_gw_id_needs_the_token(client):
+    with patch.object(proxy, 'redisClient', in_a_call()), \
+        patch.object(proxy, 'monitorGateways', new=AsyncMock(return_value=None)):
+        without = client.get("/status?gw_id=gw1")
+        with_token = client.get("/status?gw_id=gw1", headers={"Authorization": "Bearer 1234"})
+
+    assert without.status_code == 404
+    assert with_token.status_code == 200 and with_token.json()["data"]["gw_id"] == "gw1"
 
 
 def test_status_gateway_not_found(client, redis_mock):
@@ -646,44 +668,41 @@ def test_status_gateway_not_found(client, redis_mock):
     assert response.status_code == 404
 
 
-def test_status_gateway_baresip_type_monitor(client, redis_mock):
-    redis_mock.get.side_effect = [
-        "{\"gw_ip\": \"1.2.3.4\", \"gw_state\": \"started\", \"gw_type\": \"baresip\", \"room\": \"room\", \"start_time\": \"start\", \"media_duration\": \"0\", \"transcript_progress\": \"0\", \"browsing\": null}",  # First call returns baresip
-        "{\"gw_ip\": \"1.2.3.4\", \"gw_state\": \"started\", \"gw_type\": \"baresip\", \"room\": \"room\", \"start_time\": \"start\", \"media_duration\": \"00:05:30\", \"transcript_progress\": \"60%\", \"browsing\": \"ROOM\"}",  # After monitor
-        "{\"gw_ip\": \"1.2.3.4\", \"gw_state\": \"started\", \"gw_type\": \"baresip\", \"room\": \"room\", \"start_time\": \"start\", \"media_duration\": \"00:10:30\", \"transcript_progress\": \"80%\", \"browsing\": \"ROOM\"}"  # After monitor
-    ]
+def test_status_gateway_baresip_type_monitor(client):
+    redis = in_a_call("baresip", media_duration="0")
 
-    async def mock_monitor(*args, **kwargs):
-        pass
+    async def mock_monitor(gw_id, gw_ip):
+        entry = json.loads(redis.get("gateway:gw1"))
+        entry["media_duration"] = "00:10:30"
+        redis.set("gateway:gw1", json.dumps(entry))
 
-    with patch.object(proxy, 'redisClient', redis_mock), \
+    with patch.object(proxy, 'redisClient', redis), \
         patch('deploy.proxyAPI.proxy.monitorOneGateway', side_effect=mock_monitor), \
         patch.object(proxy, 'monitorGateways', return_value=None):
-        response = client.get("/status?gw_id=gw1")
+        response = client.get("/status?gw_id=c1")
 
     assert response.status_code == 200
+    assert response.json()["data"]["media_duration"] == "00:10:30"
 
 
-def test_status_gateway_baresip_unreachable_after_monitor(client, redis_mock):
-    redis_mock.get.side_effect = [
-        "{\"gw_ip\": \"1.2.3.4\", \"gw_state\": \"started\", \"gw_type\": \"baresip\", \"room\": \"room\", \"start_time\": \"start\", \"media_duration\": \"0\", \"transcript_progress\": \"0\", \"browsing\": null}",  # First call
-        None  # After monitor - gateway removed
-    ]
+def test_status_gateway_baresip_unreachable_after_monitor(client):
+    redis = in_a_call("baresip")
 
-    with patch.object(proxy, 'redisClient', redis_mock), \
-        patch('deploy.proxyAPI.proxy.monitorOneGateway',  new=AsyncMock(return_value=None) ), \
+    async def gone(gw_id, gw_ip):
+        redis.delete("gateway:gw1")
+
+    with patch.object(proxy, 'redisClient', redis), \
+        patch('deploy.proxyAPI.proxy.monitorOneGateway', side_effect=gone), \
         patch.object(proxy, 'monitorGateways', new=AsyncMock(return_value=None)):
-        response = client.get("/status?gw_id=gw1")
+        response = client.get("/status?gw_id=c1")
 
     assert response.status_code == 404
 
 
-def test_progress_endpoint_same_as_status(client, redis_mock):
-    redis_mock.get.return_value = "{\"gw_ip\": \"1.2.3.4\", \"gw_state\": \"started\", \"gw_type\": \"media\", \"room\": \"room\", \"start_time\": \"start\", \"media_duration\": \"00:05:30\", \"transcript_progress\": \"60%\", \"browsing\": \"ROOM\"}"
-
-    with patch.object(proxy, 'redisClient', redis_mock), \
+def test_progress_endpoint_same_as_status(client):
+    with patch.object(proxy, 'redisClient', in_a_call()), \
         patch.object(proxy, 'monitorGateways', new=AsyncMock(return_value=None)):
-        response = client.get("/progress?gw_id=gw1")
+        response = client.get("/progress?gw_id=c1")
 
     assert response.status_code == 200
 

@@ -12,6 +12,7 @@ import sys
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from fake_redis import DictRedis
 
 from deploy.proxyAPI import proxy
 
@@ -86,14 +87,16 @@ def test_stop_calls_the_gateway_with_the_scheme(scheme, client, redis_mock):
 
 @pytest.mark.parametrize("method, path, endpoint", [
     ("post", "/command", "command"),
-    ("get", "/ivrConfig?gw_id=gw1", "ivrConfig"),
+    ("get", "/ivrConfig?gw_id=c1", "ivrConfig"),
 ])
-def test_phone_requests_go_to_the_gateway_with_the_scheme(scheme, client, redis_mock, method, path, endpoint):
-    redis_mock.get.return_value = gateway("started")
-    with patch.object(proxy, "redisClient", redis_mock), \
+def test_phone_requests_go_to_the_gateway_with_the_scheme(scheme, client, method, path, endpoint):
+    entry = json.loads(gateway("started"))
+    entry.update({"call_id": "c1", "call_for": ""})
+    redis = DictRedis({"gateway:gw1": json.dumps(entry), "call:c1": "gw1"})
+    with patch.object(proxy, "redisClient", redis), \
             patch("deploy.proxyAPI.proxy.proxyToGateway", return_value=answer({"status": "success"})) as relay:
         if method == "post":
-            response = client.post(path, json={"gw_id": "gw1", "command": "interact", "key": "1"})
+            response = client.post(path, json={"gw_id": "c1", "command": "interact", "key": "1"})
         else:
             response = client.get(path)
     assert response.status_code == 200
