@@ -15,6 +15,7 @@ Each gateway is stored under the key `gateway:<gw_id>` as a JSON object
 | `room`, `browsing`, `peer_uri`, `peer_name`, `call_started` | the monitor, from `/gateway/status` | what the container is doing; `call_started` is UTC, `Z`-suffixed, written by the gateway at CALL_ESTABLISHED |
 | `media_duration`, `transcript_progress` | the monitor | recording and streaming containers |
 | `start_time` | `/register` | when the entry was created |
+| `call_id`, `call_for` | every write of the entry | the id of the call in progress (32 hex) and the `call_started` it was made for; a new call gets a new id, no call no id |
 
 `created`/`deleted` describe the VM, `started`/`stopped` the container on it.
 An empty field or the string `"None"` (left by the former pipe-separated
@@ -26,6 +27,19 @@ form) both read as absent.
 ```
 
 Pairing codes live under `pairing:<code>` → `gw_id`, with a short TTL.
+Calls live under `call:<call_id>` → `gw_id` while they run.
+
+## The phone drives a call, not a gateway
+
+A gateway keeps its `gw_id` for every call. The phone therefore gets the
+`call_id` of the call in progress: `/pairing/resolve` returns it in `data.gw_id`,
+and `/interact?pairingCode=` redirects with `gwId=<call_id>` (the same names as
+before, so the pages do not change). Pairing asks the gateway first, so a code
+works from the start of the call. The phone routes accept a `call_id` only while
+it is the gateway's current one; a `gw_id` works there only with
+`Bearer <PROXY_TOKEN>`. The proxy forwards the real `gw_id` to the launcher.
+
+The pages may be shown only in frames of their own site (`frame-ancestors 'self'`).
 
 ## The derived state
 
@@ -53,9 +67,8 @@ Who may call what, as `proxy.py` checks it today:
 |---|---|
 | `/start`, `/stop`, `/register`, `/unregister` | `Authorization: Bearer <PROXY_TOKEN>` |
 | `/admin/statuses` | `Bearer <PROXY_ADMIN_TOKEN>` (or Basic, the token as password); unset token = route closed |
-| `/gateway_id` | `Bearer <PROXY_ROOM_TOKEN>` |
-| `/status`, `/progress` | none: the check is commented out in `statusGateway` |
-| `/command`, `/ivrConfig`, `/browsing`, `/icon/*`, `/logo/*` | none at the proxy: relayed to the gateway's launcher with the caller's `Authorization` header; `/command` only while `gw_state` is `started` |
+| `/gateway_id` | `Bearer <PROXY_ROOM_TOKEN>`; answers the `call_id` |
+| `/status`, `/progress`, `/command`, `/ivrConfig`, `/browsing`, `/icon/*`, `/logo/*` | the current `call_id`, or a `gw_id` with `Bearer <PROXY_TOKEN>`; relayed to the gateway's launcher under the `gw_id`, with the caller's `Authorization` header; `/command` only while `gw_state` is `started` |
 | `/` and `/portal` (the vitrine, `/` is the default page), `/pairing`, `/interact`, `/docs`, their static files, `/assets/*` | none (pages); `/pairing/resolve` is rate-limited per client |
 
 ### POST /start
@@ -152,7 +165,7 @@ this side and by `manager/tests/fixtures/admin_statuses.json` on the Manager's.
 
 ### POST /command
 Forward a command to a gateway.
-- Query: `?gw_id=gw01`
+- Query: `?gw_id=<call_id>` (or a `gw_id` with the operational token)
 - Body: forwarded as-is to gateway.
 - Note: commands are rejected (403) unless gateway state == "started".
 - Response: proxied gateway response.

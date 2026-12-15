@@ -97,5 +97,6 @@ async def fetchStatuses():
             "call_seconds": callSeconds(g.get("call_started"), now),
             "transcript_progress": clean(g.get("transcript_progress")),
             "pairing_code": clean(g.get("pairing_code")),
+            "call_id": clean(g.get("call_id")),
         })
     return {"generated_at": now.isoformat(timespec="seconds"), "gateways": gateways}

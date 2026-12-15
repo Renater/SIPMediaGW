@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import httpx
 import datetime as dt
-import random, string
+import secrets, string
 import uvicorn
 from fastapi import FastAPI, Request, HTTPException, Response
 from fastapi.exceptions import RequestValidationError
@@ -30,6 +30,16 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan,
               docs_url="/api_docs",
               redoc_url="/api_redoc")
+
+# The pages only in frames of their own site (the portal shows /pairing in one): in another site's frame,
+# the remote control could be clicked without being seen.
+@app.middleware("http")
+async def sameSiteFramesOnly(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'self'")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    return response
+
 
 redisClient = redis.Redis(host=os.getenv('REDIS_HOST', '127.0.0.1'),
                           port=int(os.getenv('REDIS_PORT', '6379')),
@@ -56,7 +66,9 @@ def gatewayUrl(gwIp: str, path: str) -> str:
 #                     "physical_room": …,
 #                     "start_time": …, "media_duration": …,
 #                     "transcript_progress": …, "browsing": …,
-#                     "peer_uri": …, "peer_name": …, "call_started": …}
+#                     "peer_uri": …, "peer_name": …, "call_started": …,
+#                     "call_id": …, "call_for": …}
+# call:<call_id> => <gw_id>, for as long as that call runs
 # state: created | started | stopped | deleted, and stopping
 #   created  VM provisioned, container initialised once then stopped, unused
 #   started  container running, a call is in progress
@@ -82,7 +94,7 @@ assetDir = os.path.dirname(os.path.abspath(__file__))
 # field existed simply does not carry it.
 gwFields = ("gw_ip", "gw_state", "gw_type", "room", "physical_room", "start_time",
             "media_duration", "transcript_progress", "browsing",
-            "peer_uri", "peer_name", "call_started")
+            "peer_uri", "peer_name", "call_started", "call_id", "call_for")
 
 
 def gwLoad(raw):
@@ -95,6 +107,59 @@ def gwLoad(raw):
     except (TypeError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
+
+
+# The phone drives a call by the id of that call, not by the gw_id: a gateway keeps its gw_id for
+# every call, so a link from an earlier call would drive the next one.
+callIdTtl = 24 * 3600
+
+
+def syncCallId(gw_id: str, gw: dict):
+    """Before a gateway's entry is written. In a call, it keeps the id of that call, or gets one; a
+    new call (another call_started) gets a new id. Without a call, it has none."""
+    stored = gwLoad(redisClient.get(f"gateway:{gw_id}"))
+    callId = stored.get("call_id")
+    callStarted = gw.get("call_started") or ""
+    if gw.get("gw_state") == "started":
+        if not callId or stored.get("call_for") != callStarted:
+            if callId:
+                redisClient.delete(f"call:{callId}")
+            callId = secrets.token_hex(16)
+        gw["call_id"], gw["call_for"] = callId, callStarted
+        redisClient.setex(f"call:{callId}", callIdTtl, gw_id)
+    else:
+        if callId:
+            redisClient.delete(f"call:{callId}")
+        gw.pop("call_id", None)
+        gw.pop("call_for", None)
+
+
+def resolveGateway(request: Request, value: str):
+    """The gateway a phone route is for: by the id of its current call, or by its gw_id with the
+    operational token. (gw_id, entry), or (None, None)."""
+    if not value:
+        return None, None
+    gwId = redisClient.get(f"call:{value}")
+    if gwId:
+        gw = gwLoad(redisClient.get(f"gateway:{gwId}"))
+        if gw.get("gw_state") == "started" and gw.get("call_id") == value:
+            return gwId, gw
+    if authorize(request):
+        gw = gwLoad(redisClient.get(f"gateway:{value}"))
+        if gw:
+            return value, gw
+    return None, None
+
+
+async def callIdForPairing(code: str):
+    """The id of the call a pairing code is shown in, or None. The gateway is asked first: the
+    code is on the room screen from the start of the call, before the monitor has seen it."""
+    gwId = redisClient.get(f"pairing:{code}") if code else None
+    gw = gwLoad(redisClient.get(f"gateway:{gwId}")) if gwId else {}
+    if not gw.get("gw_ip"):
+        return None
+    await monitorOneGateway(gwId, gw["gw_ip"])
+    return gwLoad(redisClient.get(f"gateway:{gwId}")).get("call_id")
 
 
 def gwDump(gw: dict):
@@ -335,6 +400,7 @@ def updateProgressInfo(gw_id: str, gw: dict, data: dict):
     gw["peer_name"] = f"{peerName}" if peerName else None
     gw["call_started"] = f"{callStarted}" if callStarted else None
 
+    syncCallId(gw_id, gw)
     mapping = gwDump(gw)
     redisClient.set(f"gateway:{gw_id}", mapping)
 
@@ -435,14 +501,19 @@ async def gatewayIdFromPeerUri(request: Request, peer_uri: str = None):
                 "call_started": callStarted,
             }
 
-    if not best:
+    gw = gwLoad(redisClient.get(f"gateway:{best['gw_id']}")) if best else {}
+    if gw and not gw.get("call_id") and gw.get("gw_ip"):
+        await monitorOneGateway(best["gw_id"], gw["gw_ip"])
+        gw = gwLoad(redisClient.get(f"gateway:{best['gw_id']}"))
+    if not gw.get("call_id"):
         raise HTTPException(
             status_code=404,
             detail=f"No gateway currently serving '{peer_uri}'"
         )
 
+    # The id of the call: commands for the call take it, as the phone's do.
     return {
-        "gw_id": best["gw_id"],
+        "gw_id": gw["call_id"],
         "room": best["room"],
         "browsing": best["browsing"],
     }
@@ -526,7 +597,9 @@ async def adminStatus(request: Request):
             "peer_uri": cleanPart(peerUri),
             "peer_name": cleanPart(peerName),
             "call_started": cleanPart(callStarted),
-            "pairing_code": pairingByGateway.get(gw_id)
+            "pairing_code": pairingByGateway.get(gw_id),
+            # The remote control of the call, for the console's Control button.
+            "call_id": gw.get("call_id")
         }
     return result
 
@@ -664,8 +737,8 @@ async def pairingResolve(request: Request):
     # in lower case resolves like any other.
     code = str(body.get("code") or "").strip().upper()
 
-    gwId = redisClient.get(f"pairing:{code}") if code else None
-    if not gwId:
+    callId = await callIdForPairing(code)
+    if not callId:
         noteFailedCodeTry(request)
         # A malformed code and an unknown one get the same answer: the endpoint
         # says whether a code is live, and nothing else.
@@ -674,7 +747,8 @@ async def pairingResolve(request: Request):
             content={"status": "error", "error": {"code": 404, "detail": "Unknown pairing code"}, "data": None},
         )
 
-    return {"status": "success", "error": None, "data": {"gw_id": gwId}}
+    # The id of the call, in the field the pairing page has always read.
+    return {"status": "success", "error": None, "data": {"gw_id": callId}}
 
 
 @app.get("/interact")
@@ -686,10 +760,10 @@ async def interact(request: Request):
         if pairingCode and tooManyCodeTries(request):
             raise HTTPException(status_code=429, detail="Too many attempts")
         if pairingCode:
-            # Look‑up the gw_id stored under the pairing code
-            resolvedGwId = redisClient.get(f"pairing:{pairingCode}")
+            # The pairing code gives the id of the call it is shown in
+            resolvedGwId = await callIdForPairing(pairingCode)
             if resolvedGwId:
-                # Redirect to the same endpoint with the resolved gw_id
+                # Redirect to the same endpoint with the id of the call
                 redirectUrl = "{}?gwId={}".format(str(request.url).split('?')[0], resolvedGwId)
                 return RedirectResponse(url=redirectUrl, status_code=302)
             else:
@@ -706,9 +780,10 @@ async def interact(request: Request):
                 html_form = f.read()
             return Response(content=html_form, media_type="text/html")
 
-    # A gateway gone since the link was made (a reload after the call, an old
-    # tab) has nothing to drive: back to the pairing page, for the next code.
-    if not redisClient.get(f"gateway:{gwId}"):
+    # A call over since the link was made (a reload after the call, an old
+    # tab, a link from an earlier call) has nothing to drive: back to the
+    # pairing page, for the next code.
+    if not resolveGateway(request, gwId)[0]:
         return RedirectResponse(url="/pairing", status_code=302)
 
     # The page itself is the same for every gateway — same image, same file —
@@ -789,6 +864,8 @@ async def startGateway(request: Request):
             gw["gw_state"] = "started"
             gw["room"] = room if room else None
             gw["browsing"] = browsing if browsing else None
+            gw["call_started"] = None
+            syncCallId(gw_id, gw)
             mapping = gwDump(gw)
             redisClient.set(f"gateway:{gw_id}", mapping)
         else:
@@ -843,6 +920,7 @@ async def stopGateway(request: Request):
             gw["peer_name"] = ''
             gw["call_started"] = ''
             gw["gw_state"] = "deleted"
+            syncCallId(gw_id, gw)
             mapping = gwDump(gw)
             redisClient.set(f"gateway:{gw_id}", mapping)
             responseJson["status"] = "success"
@@ -877,11 +955,11 @@ async def statusGateway(request: Request, gw_id: str = None):
     if not gw_id:
         raise HTTPException(status_code=400, detail="Missing 'gw_id' parameter")
 
-    rawValue = redisClient.get(f"gateway:{gw_id}")
-    if not rawValue:
-        raise HTTPException(status_code=404, detail=f"Gateway '{gw_id}' not found")
+    asked = gw_id
+    gw_id, gw = resolveGateway(request, asked)
+    if not gw_id:
+        raise HTTPException(status_code=404, detail=f"Gateway '{asked}' not found")
 
-    gw = gwLoad(rawValue)
     gwIp = gw["gw_ip"]
 
     # ----- Refresh baresip and browser gateways on demand --------------------
@@ -904,6 +982,7 @@ async def statusGateway(request: Request, gw_id: str = None):
     # Get Status from Redis
     responseJson = getGatewayStatusFromRedis(gw_id)
     if responseJson:
+        responseJson["data"]["gw_id"] = asked
         return Response(
             content=json.dumps(responseJson),
             status_code=200,
@@ -930,11 +1009,11 @@ async def genericGatewayProxy(request: Request, endpoint: str):
     if not gw_id:
         raise HTTPException(status_code=400, detail="Missing 'gw_id' parameter")
 
-    raw_value = redisClient.get(f"gateway:{gw_id}")
-    if not raw_value:
-        raise HTTPException(status_code=404, detail=f"Gateway '{gw_id}' not found")
+    asked = gw_id
+    gw_id, gw = resolveGateway(request, asked)
+    if not gw_id:
+        raise HTTPException(status_code=404, detail=f"Gateway '{asked}' not found")
 
-    gw = gwLoad(raw_value)
     gw_ip = gw["gw_ip"]
 
     isRunning = gw.get("gw_state") == "started"
@@ -942,9 +1021,14 @@ async def genericGatewayProxy(request: Request, endpoint: str):
         print(f"Gateway '{gw_id}' is stopped, cannot send commands")
         raise HTTPException(status_code=403, detail=f"Gateway '{gw_id}' is stopped, cannot send commands")
 
+    # The launcher knows the gateway by its gw_id, not by the id of the call.
     params = dict(request.query_params)
+    if "gw_id" in params:
+        params["gw_id"] = gw_id
     headers = {"Authorization": request.headers.get("Authorization", "")}
     body = await request.json() if request.method != "GET" else None
+    if isinstance(body, dict) and "gw_id" in body:
+        body["gw_id"] = gw_id
     gw_url = gatewayUrl(gw_ip, endpoint)
 
     gw_response = await proxyToGateway(gw_url, request, params, body, headers)
@@ -983,7 +1067,7 @@ async def logoGateway(request: Request, logo_name: str):
 @app.post("/register")
 async def registerGateway(request: Request):
     def generatePairingCode(length: int = 5) -> str:
-        return "".join(random.choices(string.ascii_uppercase + string.digits, k=length))
+        return "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(length))
 
     if not authorize(request):
         return Response(
