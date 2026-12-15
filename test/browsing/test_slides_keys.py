@@ -117,12 +117,13 @@ def interact_script(key):
     session.driver = MagicMock()
     session.userInputs.put(key)
     session.interact()
-    return session.driver.execute_script.call_args.args[0]
+    return session.driver.execute_script.call_args.args
 
 
 def test_a_key_goes_to_the_menu_or_before_the_join_to_the_meeting_page():
-    assert interact_script("1") == ("if(window.menu){window.menu.interact('1');}"
-                                    "else if(window.meeting){window.meeting.interact('1');}")
+    script, key = interact_script("1")
+    assert script.index("window.menu.interact(key)") < script.index("window.meeting.interact(key)")
+    assert key == "1"
 
 
 def test_slides_shown_at_the_join_are_shared_then():
