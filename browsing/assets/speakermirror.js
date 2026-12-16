@@ -128,18 +128,20 @@ window.LevelDetector = LevelDetector;
  * the action is deployment config (menus.visio in the config template);
  * this class is key-agnostic.
  *
- * Transport: a tab-to-tab RTCPeerConnection loopback. This class runs in
- * the MAIN tab and reaches into the mirror tab's window directly (the
- * same-origin panelmirror pattern): the mirror RTCPeerConnection is
- * created with the mirror window's own constructor
- * (`new mirrorWin.RTCPeerConnection()`), so the SDP offer/answer is
- * exchanged through direct property access — no server, no channel.
- * Objects the mirror document must treat as its own (the fallback
- * MediaStream, when ontrack delivers no stream) are likewise created
- * with the mirror window's own constructors: a stream built in the main
- * realm is a foreign object there, and `instanceof` on it is unreliable.
- * Speaker switches use replaceTrack(); there is exactly one handshake
- * for the lifetime of the bridge.
+ * Transport: a plain cross-realm `srcObject` assignment. This class runs
+ * in the MAIN tab and reaches into the mirror tab's window directly (the
+ * same-origin panelmirror pattern): the active speaker's tile camera
+ * video (`video.cam` in the MAIN document) carries the participant's
+ * live MediaStream (or a raw MediaStreamTrack) as its srcObject — that
+ * object is read in the main realm and assigned straight onto the
+ * mirror overlay `<video id="speaker-video">`, which lives in the MIRROR
+ * document. Spike ruling (cross-realm srcObject probe): the
+ * main-realm stream assigned cross-realm renders at full frame rate;
+ * playback is unaffected by the mirror realm's false `instanceof
+ * MediaStream` brand check on the foreign object — so there is no RTCP
+ * loopback, no handshake, and no cross-realm instanceof guards to add.
+ * A speaker switch is a plain srcObject swap to the new tile's stream;
+ * no speaker → srcObject null (the overlay keeps its `nospeaker` UI).
  *
  * The active speaker: by default the first camera tile (DOM order) whose
  * mic is not muted and whose video carries a live video track. When the
@@ -175,12 +177,6 @@ class SpeakerMirror {
         // speaker tile in the MAIN document.
         this.nameSel = options.nameSel
             || '.lk-tile-name, [class*="participant-name"], [data-lk-participant-name]';
-        // The optional stream mode (absent in dev: zero behavior change).
-        // While the state is 'full', the current speaker's video is
-        // captured to a canvas and pushed as JPEG frames over a
-        // WebSocket to the local MJPEG bridge (cfg.wsUrl, fps, quality,
-        // resMax).
-        this.stream = options.stream || null;
         // The level detector is ON only when the deployment opts in
         // (detectorOpts present); otherwise the legacy first-unmuted
         // rule runs unchanged.
@@ -195,15 +191,14 @@ class SpeakerMirror {
         this._taps = new Map();           // (track id | stream) -> { source, analyser, sink, buf, native? }
         this._room = null;                // the Room, once found (never cache null)
         this._state = 'off';
-        this._pc = null;
-        this._mirrorPc = null;
-        this._sender = null;
-        this._remoteStream = null;
         this._timer = null;
         this._current = null;      // { tile, video, track } | null
-        this._stream = null;       // { video, ws, timer, canvas, _w, _h } | null
-        this._handshakes = 0;
-        this._handshaking = false;
+        // Rule 2 (stickiness): the key of the last speaker we actually
+        // showed. While the detector is quiet (nobody talking) we keep
+        // this speaker's video alive if it still exists. Set in _tick on
+        // attach, read in _resolveSpeaker; validated on use (a stale key
+        // whose video is gone simply falls through to rule 1).
+        this._lastActiveKey = null;
         this._forced = new Set();  // main-doc videos carrying data-sm-force
     }
 
@@ -238,14 +233,15 @@ class SpeakerMirror {
         return this._state;
     }
 
-    /** Idempotent: stop the watcher, close both pcs, remove the overlay. */
+    /** Idempotent: stop the watcher, detach the overlay video, remove the overlay. */
     destroy() {
         if (this._timer) { clearInterval(this._timer); this._timer = null; }
-        this._stopStream();
-        if (this._pc) { try { this._pc.close(); } catch (e) { /* already gone */ } this._pc = null; }
-        if (this._mirrorPc) { try { this._mirrorPc.close(); } catch (e) { /* already gone */ } this._mirrorPc = null; }
-        this._sender = null;
         this._current = null;
+        // Detach the overlay video (idempotent; the element is removed
+        // below — a held reference must see srcObject null).
+        const v = this._tab && !this._tab.closed
+            ? this._tab.document.getElementById('speaker-video') : null;
+        if (v) v.srcObject = null;
         // Tear down the meter branches (both the per-native-track room
         // taps and the per-stream <audio> fallback taps): the taps are
         // non-invasive (the meeting audio was never routed through our
@@ -296,7 +292,14 @@ class SpeakerMirror {
             'background:rgba(0,0,0,0.55);color:#fff;font:14px sans-serif;' +
             'border-radius:3px;pointer-events:none;}' +
             '#speaker-name:empty{display:none;}' +
-            '#speaker-overlay.full #speaker-name{font-size:22px;padding:4px 12px;}';
+            '#speaker-overlay.full #speaker-name{font-size:22px;padding:4px 12px;}' +
+            // name-only: the detected speaker has no camera — hide the
+            // video, suppress the no-speaker text, center the name.
+            '#speaker-overlay.nameonly video{visibility:hidden;}' +
+            '#speaker-overlay.nameonly #speaker-nospeaker{display:none;}' +
+            '#speaker-overlay.nameonly #speaker-name{left:50%;top:50%;' +
+            'bottom:auto;transform:translate(-50%,-50%);font-size:18px;' +
+            'padding:6px 16px;text-align:center;white-space:nowrap;}';
         doc.head.appendChild(style);
         const o = doc.createElement('div');
         o.id = 'speaker-overlay';
@@ -337,22 +340,57 @@ class SpeakerMirror {
 
     /**
      * The speaker. Detector OFF (legacy): first camera tile (DOM order)
-     * with an unmuted mic and a live video track. Detector ON: the tile
-     * matching the active speaker's key — and ONLY that tile: the active
-     * speaker without a usable camera shows "no active speaker", not the
-     * next-loudest with a camera.
+     * with an unmuted mic and a live video track. Detector ON, in
+     * priority order — the LEVEL DETECTOR is the reliable "who is talking"
+     * signal (loudest above threshold, hysteresis + sustained lead); a
+     * "video + open mic" tile is NOT reliable (an unmuted-but-silent person
+     * is not the speaker), so we never fall back to one on a guess:
+     *   1. The detected speaker, with a usable camera -> its video + name.
+     *   2. The detected speaker, WITHOUT a usable camera -> its NAME only
+     *      (no video, not "no active speaker", not the next-loudest video).
+     *   3. Nobody detected + the last shown speaker's video still exists
+     *      -> keep it (rule 2, stickiness: they stopped talking).
+     *   4. Nobody detected (and no sticky video) -> "no active speaker".
      */
     _resolveSpeaker() {
         const tiles = document.querySelectorAll(this.tileSel);
         if (this._detector) {
             const key = this._detector.current();
-            if (!key) return null;
-            for (const tile of tiles) {
-                if (this._keyOf(tile) === key)
-                    return this._speakerFrom(tile);
+            if (key) {
+                const sp = this._speakerByKey(key, tiles);
+                if (sp) return sp;   // 1. detected, has a camera
+                const tile = this._tileByKey(key, tiles);
+                if (tile)
+                    return { tile: tile, video: null, track: null,
+                             nameOnly: true };   // 2. detected, no camera
+                return null;                 // stale key -> no active speaker
             }
-            return null;
+            // Nobody is detected as speaking (silent gap):
+            if (this._lastActiveKey) {
+                const sp = this._speakerByKey(this._lastActiveKey, tiles);
+                if (sp) return sp;   // 3. rule 2: the last speaker's video is alive
+            }
+            return null;              // 4. no active speaker (no video+mic guess)
         }
+        return this._firstVideoMicSpeaker(tiles);       // legacy
+    }
+
+    /** The tile matching `key` (whatever its camera state), else null. */
+    _tileByKey(key, tiles) {
+        for (const tile of tiles) {
+            if (this._keyOf(tile) === key) return tile;
+        }
+        return null;
+    }
+
+    /** The tile matching `key`, if it is a usable video+mic speaker, else null. */
+    _speakerByKey(key, tiles) {
+        const tile = this._tileByKey(key, tiles);
+        return tile ? this._speakerFrom(tile) : null;
+    }
+
+    /** The first tile in DOM order that is a usable video+mic speaker, else null. */
+    _firstVideoMicSpeaker(tiles) {
         for (const tile of tiles) {
             const sp = this._speakerFrom(tile);
             if (sp) return sp;
@@ -682,13 +720,11 @@ class SpeakerMirror {
         if (this._state === 'off') {
             this._detach();
             this._syncForce();     // leaving 'full' clears immediately
-            this._syncStream();
             return;
         }
         o.classList.add(this._state);
         this._tick();              // do not wait for the next watcher tick
         this._syncForce();         // entering 'full' forces immediately
-        this._syncStream();
     }
 
     /** Re-resolve the speaker and attach/detach as needed. */
@@ -698,15 +734,15 @@ class SpeakerMirror {
             this._detector.update(performance.now(), this._sampleLevels());
         }
         const sp = this._resolveSpeaker();
-        if (sp && (!this._current || this._current.track !== sp.track
-                   || this._current.video !== sp.video)) {
-            // A switch cannot be delivered while the first handshake is
-            // in flight (_attach would drop it and nothing would retry —
-            // _current would already match). Keep it pending: the next
-            // tick re-adopts once the handshake has settled.
-            if (this._handshaking) return;
+        if (sp && !this._sameSpeaker(this._current, sp)) {
+            // A switch is a plain srcObject swap (or a name-only swap):
+            // the assignment is synchronous, so no deferral is possible.
             this._current = sp;
-            this._attach(sp.track);
+            if (sp.nameOnly) this._attachNameOnly(sp.tile);
+            else this._attach(sp.video);
+            // Rule 2: remember who we are now showing, so a later silent
+            // gap sticks to this speaker's video while it still exists.
+            this._lastActiveKey = this._keyOf(sp.tile);
         } else if (!sp) {
             // No speaker (or never was one): the visible overlay must show
             // "no active speaker" — _detach is idempotent.
@@ -724,65 +760,68 @@ class SpeakerMirror {
             if (nm.textContent !== name) nm.textContent = name;
         }
         this._syncForce();
-        this._syncStream();
     }
 
-    _attach(track) {
+    /**
+     * The srcObject transport: assign the speaker tile's LIVE source
+     * (read in the MAIN realm) onto the mirror overlay video (MIRROR
+     * realm). A plain cross-realm assignment — spike-verified to render
+     * at full frame rate with no RTCP loopback and no cross-realm
+     * instanceof guards. `video.srcObject` is the tile camera's
+     * MediaStream (or a raw MediaStreamTrack, the _videoTrack defensive
+     * branch — <video>.srcObject accepts both).
+     */
+    _attach(video) {
         const o = this._overlay();
-        if (!o || this._handshaking) return;
-        this._handshaking = true;
-        (async () => {
-            try {
-                if (!this._pc) await this._handshake();
-                await this._sender.replaceTrack(track);
-                // A detach or a speaker switch may have landed while the
-                // replaceTrack was in flight: only restore the video if
-                // this track is still the current one. Re-attach after a
-                // detach also needs the srcObject put back — replaceTrack
-                // reuses the existing remote stream without re-firing
-                // ontrack.
-                if (this._current && this._current.track === track) {
-                    const v = this._tab.document.getElementById('speaker-video');
-                    if (v && this._remoteStream) v.srcObject = this._remoteStream;
-                    o.classList.remove('nospeaker');
-                }
-            } catch (e) {
-                console.error('[SpeakerMirror] attach failed:', e);
-                // A failed handshake leaves _pc/_sender half-built: the
-                // next attach would skip the handshake (the pc exists) and
-                // replaceTrack on a never-negotiated connection. Reset the
-                // bridge so the next attach re-handshakes; _current is
-                // cleared so the next tick re-adopts the speaker.
-                if (!this._remoteStream) {
-                    if (this._pc) { try { this._pc.close(); } catch (e2) { /* closed */ } this._pc = null; }
-                    if (this._mirrorPc) { try { this._mirrorPc.close(); } catch (e2) { /* closed */ } this._mirrorPc = null; }
-                    this._sender = null;
-                    this._current = null;
-                }
-            } finally {
-                this._handshaking = false;
-            }
-        })();
+        if (!o) return;
+        const v = this._tab.document.getElementById('speaker-video');
+        const src = video && video.srcObject;
+        if (v && src && v.srcObject !== src) v.srcObject = src;
+        o.classList.remove('nospeaker', 'nameonly');
+    }
+
+    /**
+     * The "name only" attach: the detected active speaker has NO usable
+     * camera, so we show their NAME (no video) — not "no active speaker"
+     * (they ARE the speaker) and not the next-loudest person's video.
+     * The name itself is written by _tick's name sync; here we only flip
+     * the overlay's mode (hide the video, suppress the no-speaker text).
+     */
+    _attachNameOnly(tile) {
+        const o = this._overlay();
+        if (!o) return;
+        o.classList.remove('nospeaker');
+        o.classList.add('nameonly');
+        // No video for a camera-less speaker.
+        const v = this._tab.document.getElementById('speaker-video');
+        if (v) v.srcObject = null;
+    }
+
+    /**
+     * Two resolved speakers are "the same" (no re-attach needed) when they
+     * carry the same tile AND the same live track. A name-only speaker has
+     * a null track, so a name-only A -> name-only B switch is detected by
+     * the tile, and a video<->name-only switch by the (null) track.
+     */
+    _sameSpeaker(a, b) {
+        return a && b && a.tile === b.tile && a.track === b.track;
     }
 
     _detach() {
         const o = this._overlay();
         if (!o) return;
+        o.classList.remove('nameonly');
         o.classList.add('nospeaker');
         // Forget the attachment: the next _tick must re-attach (the off
         // path detaches without going through _tick's speaker branch).
         this._current = null;
-        // replaceTrack(null) stops the remote track but the receiver keeps
-        // its stream object — clear it so the video shows nothing.
+        // Clear the srcObject so the video shows nothing.
         const v = this._tab.document.getElementById('speaker-video');
         if (v) v.srcObject = null;
         // Clear the name so a stale label never lingers (the off path
         // detaches without going through _tick's name sync).
         const nm = this._tab.document.getElementById('speaker-name');
         if (nm) nm.textContent = '';
-        if (this._sender) {
-            this._sender.replaceTrack(null).catch(() => { /* closed */ });
-        }
     }
 
     /**
@@ -839,139 +878,6 @@ class SpeakerMirror {
             if (v !== want) this._unforceVideo(v);
         if (want) this._forceVideo(want);
         else this._clearForceStyle();
-    }
-
-    /**
-     * The single decision point for the stream mode (the stream option
-     * absent: a no-op). While the state is 'full' and a speaker with a
-     * video exists, exactly that speaker's video is streamed; otherwise
-     * nothing is. Re-run on every state change and tick, so the stream
-     * follows the speaker and starts/stops with the state.
-     */
-    _syncStream() {
-        if (!this.stream) return;
-        const want = (this._state === 'full' && this._current
-            && this._current.video) ? this._current.video : null;
-        if (want === null) { this._stopStream(); return; }
-        if (this._stream && this._stream.video === want) return;
-        this._stopStream();
-        this._startStream(want);
-    }
-
-    /**
-     * Start capturing `video` to a canvas and pushing JPEG frames over
-     * a WebSocket (cfg.wsUrl). The canvas is resized to the source's
-     * intrinsic size scaled down to resMax (even dimensions, min 2). A
-     * frame that races a stop is dropped (this._stream may point at a
-     * different capture by the time the async blob resolves).
-     */
-    _startStream(video) {
-        const cfg = this.stream;
-        const ws = new WebSocket(cfg.wsUrl);
-        ws.binaryType = 'arraybuffer';
-        const stream = { video: video, ws: ws, timer: null,
-                         canvas: null, _w: 0, _h: 0 };
-        this._stream = stream;
-        const capture = () => {
-            if (ws.readyState !== WebSocket.OPEN) return;
-            const srcW = video.videoWidth;
-            const srcH = video.videoHeight;
-            if (!srcW || !srcH) return;        // no data yet
-            // (Re)create the canvas when the target size changed: the
-            // source's intrinsic size scaled down to resMax, even
-            // dimensions (min 2).
-            const k = Math.min(1, (cfg.resMax || 1280) / Math.max(srcW, srcH));
-            const w = Math.max(2, Math.floor(srcW * k / 2) * 2);
-            const h = Math.max(2, Math.floor(srcH * k / 2) * 2);
-            if (stream._w !== w || stream._h !== h) {
-                stream._w = w;
-                stream._h = h;
-                const c = document.createElement('canvas');
-                c.width = w;
-                c.height = h;
-                stream.canvas = c;
-            }
-            try {
-                stream.canvas.getContext('2d').drawImage(video, 0, 0, w, h);
-            } catch (e) { /* not ready yet */ }
-            stream.canvas.toBlob(blob => {
-                if (!blob) return;
-                blob.arrayBuffer().then(buf => {
-                    if (this._stream === stream
-                        && ws.readyState === WebSocket.OPEN)
-                        ws.send(buf);
-                }, () => { /* the blob is gone: skip the frame */ });
-            }, 'image/jpeg', cfg.quality !== undefined ? cfg.quality : 0.85);
-        };
-        ws.onopen = () => {
-            stream.timer = setInterval(capture,
-                Math.max(20, Math.floor(1000 / (cfg.fps || 25))));
-        };
-        ws.onclose = () => {
-            // A dead socket (or a dropped connection) ends this capture;
-            // the next _syncStream tick restarts it (a reconnect).
-            if (this._stream === stream) this._stopStream();
-        };
-    }
-
-    /** Stop the stream capture (idempotent; a no-op without one). */
-    _stopStream() {
-        if (!this._stream) return;
-        const s = this._stream;
-        this._stream = null;
-        if (s.timer) { clearInterval(s.timer); s.timer = null; }
-        try { s.ws.close(); } catch (e) { /* already closed */ }
-    }
-
-    /**
-     * Wait for ICE gathering to finish. The loopback has no trickle
-     * channel: the other peer only ever sees the localDescription read at
-     * exchange time. Gathering completes asynchronously after
-     * setLocalDescription, so reading the SDP early hands over zero
-     * candidates — neither side ever learns the other's, and the
-     * connection stalls at 'new' forever (no media, video black).
-     */
-    _waitGathered(pc, timeoutMs = 3000) {
-        return new Promise((resolve, reject) => {
-            const timer = setTimeout(() => {
-                pc.removeEventListener('icegatheringstatechange', check);
-                reject(new Error('ICE gathering did not complete in ' + timeoutMs + 'ms'));
-            }, timeoutMs);
-            const check = () => {
-                if (pc.iceGatheringState === 'complete') {
-                    clearTimeout(timer);
-                    pc.removeEventListener('icegatheringstatechange', check);
-                    resolve();
-                }
-            };
-            pc.addEventListener('icegatheringstatechange', check);
-            check();
-        });
-    }
-
-    /** The one handshake for the lifetime of the bridge. */
-    async _handshake() {
-        this._pc = new RTCPeerConnection();
-        this._mirrorPc = new this._tab.RTCPeerConnection();
-        this._sender = this._pc.addTransceiver('video').sender;
-        this._mirrorPc.ontrack = (e) => {
-            const v = this._tab.document.getElementById('speaker-video');
-            // ontrack often delivers no stream: build the fallback with
-            // the MIRROR window's MediaStream, so the mirror document
-            // sees a same-realm object (a main-realm stream is foreign
-            // there and its instanceof is unreliable).
-            this._remoteStream = e.streams[0] || new this._tab.MediaStream([e.track]);
-            if (v) v.srcObject = this._remoteStream;
-        };
-        const offer = await this._pc.createOffer();
-        await this._pc.setLocalDescription(offer);
-        await this._waitGathered(this._pc);
-        await this._mirrorPc.setRemoteDescription(this._pc.localDescription);
-        const answer = await this._mirrorPc.createAnswer();
-        await this._mirrorPc.setLocalDescription(answer);
-        await this._waitGathered(this._mirrorPc);
-        await this._pc.setRemoteDescription(this._mirrorPc.localDescription);
-        this._handshakes++;
     }
 }
 

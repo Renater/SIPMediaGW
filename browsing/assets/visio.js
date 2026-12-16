@@ -10,9 +10,9 @@ class Visio extends UIHelper{
         this.passwordPrompt = JSON.parse(prompts)[lang]['password'];
         this.slideSelector = "video.lk-participant-media-video[data-lk-source='screen_share']";
         this.dualScreenOn = dualScreenOn.toLowerCase() == 'true';
-        // Speaker-video overlay (key 7): the live tile selectors.
+        // Speaker-video overlay (key 7): the live tile selectors
         // The app sets data-lk-audio-muted on the tile itself;
-        // the red badge rendered over it is a lagging decoration of the same state,
+        // the red badge rendered over it is a lagging decoration of the same state, 
         // not a reliable marker.
         this.speakerSelectors = {
             tileSel: ".lk-participant-tile",
@@ -299,8 +299,7 @@ class Visio extends UIHelper{
             return false;
         }
         // Gateway-injected mirror config (absent in dev — cfg = {} keeps
-        // today's behavior: the fixed dual layout, speaker overlay off,
-        // no stream).
+        // today's behavior: the fixed dual layout, speaker overlay off).
         const cfg = this.mirrorCfg || {};
         if (!this.panelMirror) {
             // Dual mode: the mirror shows chat and participants side by
@@ -331,20 +330,28 @@ class Visio extends UIHelper{
             // The key-7 speaker-video overlay shares the mirror tab.
             if (!this.speakerMirror) {
                 const spkOpts = Object.assign({}, this.speakerSelectors);
-                if (cfg.stream) spkOpts.stream = cfg.stream;
                 this.speakerMirror = new SpeakerMirror(this.panelMirror.tab(),
                     spkOpts);
                 this.speakerMirror.start();
-                // Stream mode: the overlay auto-starts in the 'small'
-                // state — the mirrored view carries the stream.
-                if (cfg.stream) this.speakerMirror.setState('small');
+                // A share cycle destroyed + recreated the overlay: restore
+                // it to 'small' if it was active before the share (the
+                // user's ruling — at the end of a presentation the
+                // informational elements come back). 'full' is not
+                // restored: it would re-force the main-doc speaker video.
+                if (this._speakerWasActive) {
+                    this.speakerMirror.setState('small');
+                    this._speakerWasActive = false;
+                }
             }
         }
         return started;
     }
     stopPanelMirror() {
-        // The overlay dies with the mirror window.
+        // The overlay dies with the mirror window. Remember whether it was
+        // active so a share cycle (which destroys + recreates it) can
+        // restore it to 'small' instead of losing the user's key-7 state.
         if (this.speakerMirror) {
+            this._speakerWasActive = this.speakerMirror.state() !== 'off';
             this.speakerMirror.destroy();
             this.speakerMirror = null;
         }
@@ -450,7 +457,7 @@ class Visio extends UIHelper{
         const panelKey = (name) => {
             if (mirrorRunning) {
                 if (name === 'participants') {
-                    // 5 is a cycle (open -> page down ->
+                    // Ruling 2026-12-05: 5 is a cycle (open -> page down ->
                     // close at the bottom); 3 stays a column toggle.
                     this.panelMirror.pageParticipants();
                 } else {
