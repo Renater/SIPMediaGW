@@ -8,6 +8,7 @@ import json
 import time
 import threading
 import subprocess
+import urllib.request
 from selenium import webdriver
 from selenium.common.exceptions import NoSuchWindowException, WebDriverException
 import rtcstatsTrace
@@ -42,13 +43,17 @@ class Browsing:
         self.chromeOptions = chromeOptions
         self.streamMode = streamModeEnabled(os.getenv("DUAL_SCREEN_LAYOUT"),
                                              os.getenv("MIRROR_STREAM"))
-        self.mirrorSpeakerState = None
-        self.mirrorStream = None
         # Stream mode: the IVR already established the permanent pull + floor
         # (logo on the 2nd screen), so the floor starts HELD. checkStreamedSlide
         # then follows the flux (dual screen on / share) to release it back to
         # mono when there is no content for the 2nd screen.
         self._streamFloorHeld = self.streamMode
+        # Stream mode: the IVR established the bridge pull (logo on the
+        # 2nd screen) before Browsing starts, so the slide source belief
+        # starts at "bridge". _manageSlideSource edge-triggers it to
+        # x11grab (the mirror's 3rd virtual X monitor) and back.
+        self._slideSource = "bridge"
+        self.mirrorStream = None
         if os.environ.get('AUDIO_ONLY') == "true":
             self.chromeOptions.add_argument('--headless=new')
             self.chromeOptions.add_argument('--use-fake-ui-for-media-stream')
@@ -266,8 +271,7 @@ class Browsing:
                 "screenShared: meeting.screenShareState ? meeting.screenShareState() : false, "
                 "streamedSlide: !!(meeting.slideStreamer && meeting.slideStreamer.currentVideo), "
                 "mirrorOn: !!(meeting.panelMirror && ['running','stale'].indexOf(meeting.panelMirror.state()) >= 0), "
-                "stale: !!(meeting.panelMirror && meeting.panelMirror.isStale()), "
-                "spkState: meeting.speakerMirror && meeting.speakerMirror.state ? meeting.speakerMirror.state() : null }")
+                "stale: !!(meeting.panelMirror && meeting.panelMirror.isStale()) }")
         except NoSuchWindowException:
             print("Chromium window closed", flush=True)
             self.driver = None
@@ -277,15 +281,6 @@ class Browsing:
             return
         action = self.panelMirrorAction(state or {})
         if action == "start":
-            if self.streamMode:
-                # The permanent pull is already up (established in the
-                # IVR); hand the mirror tab its canvas-path config before
-                # it starts. A failure here is logged, not fatal: the
-                # CDP path keeps covering the capture.
-                try:
-                    self.driver.execute_script("meeting.mirrorCfg = arguments[0];", self._mirrorCfg())
-                except WebDriverException as e:
-                    print(f"Error injecting mirror config: {e}", flush=True)
             # The typeof guards keep non-Visio modules (no panelState /
             # startPanelMirror) at "noop" — the mirror is Visio-only today.
             try:
@@ -307,19 +302,6 @@ class Browsing:
                 return
             except WebDriverException as e:
                 print(f"Error stopping panel mirror: {e}", flush=True)
-        if self.streamMode:
-            # Feed the CDP capture loop: on "full" the JS canvas path owns
-            # the frames and the capture holds still.
-            self.mirrorSpeakerState = (state or {}).get("spkState")
-
-    def _mirrorCfg(self):
-        from mirrorStream import parseVidSize, parseIntEnv
-        w, h = parseVidSize(os.getenv("VID_SIZE_SLIDE"))
-        return {"width": w, "height": h, "fill": True,
-                "stream": {"wsUrl": "ws://127.0.0.1:8080/ws",
-                           "fps": parseIntEnv("MIRROR_STREAM_FPS", 25),
-                           "quality": 0.85,
-                           "resMax": w}}
 
     def checkStreamedSlide(self):
         if not self.driver:
@@ -328,6 +310,7 @@ class Browsing:
             # The pull is permanent (established in the IVR); the floor
             # follows the flux (dual screen on / share).
             self._manageStreamFloor()
+            self._manageSlideSource()
             return
         try:
             streamedSlide = self.driver.execute_script("if(meeting.slideStreamer){" \
@@ -379,6 +362,45 @@ class Browsing:
             subprocess.run(['echo "/floorrel" | netcat -q 1 127.0.0.1 5555'], shell=True)
             self._streamFloorHeld = False
 
+    def _manageSlideSource(self):
+        """Stream mode: make the slide source follow the mirror. While the
+        panel mirror is live (and not stale, and no share is taking over the
+        2nd screen) the slide source is the x11grab of the 3rd virtual X
+        monitor where the mirror window sits; otherwise it is the bridge logo
+        MJPEG pull established in the IVR. The decision is pure
+        (slideSourceAction, unit-tested) and this method only reads the state
+        in-page and applies the action edge-triggered — the netcat /slidesrc
+        is sent only on a change, never churned on a noop."""
+        try:
+            state = self.driver.execute_script(
+                "return meeting && { mirrorOn: !!(meeting.panelMirror && ['running','stale'].indexOf(meeting.panelMirror.state()) >= 0), "
+                "stale: !!(meeting.panelMirror && meeting.panelMirror.isStale()), "
+                "screenShared: meeting.screenShareState ? meeting.screenShareState() : false, "
+                "streamedSlide: !!(meeting.slideStreamer && meeting.slideStreamer.currentVideo) }")
+        except NoSuchWindowException:
+            print("Chromium window closed", flush=True)
+            self.driver = None
+            return
+        except WebDriverException as e:
+            print(f"Error reading slide source state: {e}", flush=True)
+            return
+        action = slideSourceAction(state or {}, self._slideSource)
+        if action == "noop":
+            return
+        from mirrorStream import (parseVidSize, parseIntEnv, evenSize,
+                                  slidePullCommand, x11grabPullCommand)
+        w, h = evenSize(*parseVidSize(os.getenv("VID_SIZE_SLIDE")))
+        aw, _ = parseVidSize(os.getenv("VID_SIZE_APP"))
+        fps = parseIntEnv("MJPEG_FPS", 25)
+        if action == "x11grab":
+            command = x11grabPullCommand(os.getenv("DISPLAY_WEB", ":99"),
+                                         2 * aw, "%dx%d" % (w, h), fps)
+        else:
+            command = slidePullCommand(True, "%dx%d" % (w, h), fps)
+        subprocess.run(['echo "{}" | netcat -q 1 127.0.0.1 5555'.format(command)],
+                       shell=True)
+        self._slideSource = action
+
     def interact(self):
         try:
             inKey = self.userInputs.get(True, 0.02)
@@ -408,6 +430,26 @@ class Browsing:
     def unset(self):
         pass
 
+    def _mainCdpTargetId(self):
+        """The CDP target id of the main (driver) window, read right after
+        the driver is created, when it is the only about:blank page target
+        (the mirror window does not exist yet). The keeper must never park
+        the main window — it parks the mirror (a separate window) only.
+        None when it cannot be determined (the keeper then has no
+        exclusion and relies on the mirror not existing yet)."""
+        from mirrorStream import parseIntEnv
+        port = parseIntEnv("MIRROR_CDP_PORT", 9333)
+        try:
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/json" % port, timeout=2) as resp:
+                targets = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return None
+        pages = [t for t in targets if isinstance(t, dict)
+                 and t.get("type") == "page"
+                 and t.get("url") in ("about:blank", "about:blank#blocked")]
+        return pages[0].get("id") if len(pages) == 1 else None
+
     def run(self):
         try:
             # Before Chrome starts: the trace must wrap WebRTC before the meeting scripts run.
@@ -420,13 +462,14 @@ class Browsing:
                 options=self.chromeOptions
             )
             if self.streamMode:
-                from mirrorStream import MirrorStream, parseVidSize, parseIntEnv
+                from mirrorStream import (MirrorStream, parseVidSize,
+                                          parseIntEnv)
                 w, h = parseVidSize(os.getenv("VID_SIZE_SLIDE"))
+                left = 2 * parseVidSize(os.getenv("VID_SIZE_APP"))[0]
                 self.mirrorStream = MirrorStream(
                     cdpPort=parseIntEnv("MIRROR_CDP_PORT", 9333),
-                    wsUrl="ws://127.0.0.1:8080/ws",
-                    width=w, height=h,
-                    stateGet=lambda: self.mirrorSpeakerState)
+                    width=w, height=h, left=left,
+                    mainTargetId=self._mainCdpTargetId())
                 self.mirrorStream.start()
             self.loadPage()
             self.join()
@@ -467,13 +510,13 @@ class Browsing:
 
     def stop(self):
         try:
-            if self.mirrorStream:
-                self.mirrorStream.stop()
             if self.streamMode:
                 # The pull was permanent (floorreq in the IVR); the floor
                 # follows the flux — release it with the meeting.
                 subprocess.run(['echo "/floorrel" | netcat -q 1 127.0.0.1 5555'], shell=True)
                 self._streamFloorHeld = False
+            if self.mirrorStream:
+                self.mirrorStream.stop()
             self.room={}
             self.name=''
             if self.driver:
@@ -491,3 +534,25 @@ class Browsing:
                 print("Browsing stopped", flush=True)
         except Exception as e:
             traceback.print_exc(file=sys.stdout)
+
+
+def slideSourceAction(state, currentSource):
+    """Pure decision for the stream-mode slide source: the source FOLLOWS THE
+    MIRROR. It is the x11grab of the 3rd virtual X monitor (where the mirror
+    window sits) while the panel mirror is live — mirrorOn, not stale — and
+    no content is taking over the 2nd screen (a screen share or a streamed
+    slide shows on the composite itself, so grabbing it again would be
+    redundant); otherwise it is the bridge logo MJPEG pull. Missing state (an
+    empty dict, e.g. the driver is gone) reads as no mirror -> bridge. Edge
+    triggered: "x11grab" / "bridge" only when currentSource differs from the
+    wanted source, "noop" when it already matches. PURE; state carries
+    mirrorOn, stale, screenShared, streamedSlide and currentSource is the
+    coordinator's current belief ("x11grab" | "bridge" | None)."""
+    want = bool(state.get("mirrorOn")) \
+        and not state.get("stale") \
+        and not (state.get("screenShared") or state.get("streamedSlide"))
+    if want and currentSource != "x11grab":
+        return "x11grab"
+    if not want and currentSource != "bridge":
+        return "bridge"
+    return "noop"

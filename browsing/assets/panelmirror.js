@@ -412,6 +412,13 @@ class PanelMirror {
             '</head><body>' + body + '</body></html>'
         );
         doc.close();
+        // The title 'gw-mirror' is the mirror window's IDENTIFIER: the CDP
+        // keeper (commit 1) / W3C manager (commit 2) and the E2E probe all
+        // find the mirror window by this title. doc.open() above replaces
+        // the document and wipes any title set earlier, so the title is set
+        // here, after doc.close(): the build is synchronous, so this is
+        // still before the window maps.
+        tab.document.title = 'gw-mirror';
     }
 
     _installObservers(source) {

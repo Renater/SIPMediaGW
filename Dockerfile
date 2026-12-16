@@ -1,6 +1,6 @@
 FROM debian:12-slim
 
-ARG BARESIP_BRANCH=v3.15.0_patchv6
+ARG BARESIP_BRANCH=v3.15.0_patchv7
 ARG BARESIP_VERSION=3.15.0
 ARG ALLOW_DEV_BUILD=
 ARG GW_VERSION=dev
@@ -25,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-pip python3-setuptools python3.11-venv \
     libnss3 openssl \
     libavcodec-dev libavformat-dev libavutil-dev libavdevice-dev \
+    libswscale-dev \
     libvpx-dev libopus-dev \
     libv4l-dev libx11-dev libxext-dev libspandsp-dev libasound2-dev libsdl2-dev \
     libssl-dev \
@@ -36,6 +37,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -r baresip re \
     && apt-get remove --purge -y \
     libavcodec-dev libavformat-dev libavutil-dev libavdevice-dev \
+    libswscale-dev \
     libv4l-dev libx11-dev libxext-dev libspandsp-dev libasound2-dev libsdl2-dev \
     libvpx-dev libopus-dev \
     libssl-dev \

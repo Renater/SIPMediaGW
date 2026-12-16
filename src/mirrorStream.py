@@ -1,17 +1,17 @@
-"""mirrorStream.py — CDP capture loop for the speaker mirror.
+"""mirrorStream.py — CDP window keeper for the speaker mirror.
 
-Streams the hidden second browser window (the mirror tab) into the local
-MJPEG bridge. Capture is HYBRID: the JS canvas path (speakermirror.js)
-owns state "full"; this module owns everything else. A daemon thread,
-over Chrome DevTools Protocol, (a) moves the mirror tab's window
-off-screen at a fixed size, and (b) on states other than "full"
-("small" / "off" / not-yet-a-meeting) captures the viewport as JPEG and
-pushes it as a binary frame on the local bridge WebSocket.
+Parks the hidden second browser window (the mirror tab) on the 3rd virtual
+X monitor so the baresip x11grab slide source can capture clean mirror
+content. A daemon thread, over Chrome DevTools Protocol, measures the
+window's real content viewport (Chrome's own tabstrip+toolbar vary per
+launch) and offsets the window so its CONTENT AREA lands exactly at
+(left, 0) sized width x height — the chrome rides off-screen above the
+monitor top. There is NO image capture here: the x11grab in the slide
+source does the capturing.
 
 Importable without a browser: everything is lazy/threaded.
 """
 
-import base64
 import json
 import os
 import re
@@ -48,13 +48,6 @@ def pickMirrorTarget(targets):
     return None
 
 
-def frameGate(state):
-    """Should the CDP path send a frame for this speaker-mirror state?
-    The CDP loop sends on "small"/"off"/unknown (incl. None — not yet a
-    meeting); the JS canvas path owns "full". PURE."""
-    return state != "full"
-
-
 def parseVidSize(value, default=(1280, 720)):
     """Parse a "WIDTHxHEIGHT" string into a (width, height) tuple.
     None/empty/unparseable -> default. PURE."""
@@ -67,10 +60,10 @@ def parseVidSize(value, default=(1280, 720)):
 
 
 def evenSize(width, height):
-    """Floor both dimensions to the nearest even integer: the H264 yuv420p
-    encoder (libx264) hard-rejects odd dimensions ("height not divisible by
-    2"), so the captured frame must be even on both axes. Flooring never
-    exceeds the configured size. PURE."""
+    """Floor both dimensions to the nearest even integer: the x11grab
+    capture must be even on both axes for the H264 yuv420p encoder
+    (libx264 rejects odd dimensions). Flooring never exceeds the
+    configured size. PURE."""
     return (width - (width % 2), height - (height % 2))
 
 
@@ -84,52 +77,68 @@ def slidePullCommand(streamMode, res, fps):
     return "/slidesrc avformat,http://0.0.0.0:8080,{},{},1000000".format(res, fps)
 
 
+def x11grabPullCommand(display, left, res, fps, bitrate=1000000):
+    """The netcat payload that pulls an X11 grab of the mirror's 3rd virtual
+    monitor into the room as the slide source, e.g. the exact string sent to
+    port 5555: "/slidesrc avformat,x11grab,{display}.0+{left},0,{res},{fps},{bitrate}".
+    Unlike slidePullCommand, the device field itself carries a comma (the
+    x11grab geometry offset, e.g. ":99.0+2560,0"); the fork parser
+    (v3.15.0_patchv7) handles this by anchoring on the trailing WxH,fps,bitrate
+    tail. No echo/netcat wrapper. PURE."""
+    return "/slidesrc avformat,x11grab,{}.0+{},0,{},{},{}".format(
+        display, left, res, fps, bitrate)
+
+
 class MirrorStream:
-    """Daemon-threaded CDP capture loop.
+    """Daemon-threaded CDP window keeper.
+
+    Parks the mirror window on the 3rd virtual X monitor (the x11grab slide
+    source grabs that monitor) via a geometry offset: place the window at
+    (left, 0) sized width x height, let Chrome's own chrome settle, measure
+    the real content viewport, then re-place the window offset by the chrome
+    so the CONTENT AREA lands exactly at (left, 0) width x height. No
+    capture.
 
     Per iteration:
       1. pick the mirror target from GET http://127.0.0.1:{cdpPort}/json
-      2. no target -> close the CDP ws + the frame ws, wait 0.5 s
+      2. no target -> close the CDP ws, wait 0.5 s
       3. target id changed (or no CDP ws) -> reconnect, reset the
          settled-window flag
-      4. window not yet settled for this target -> move it off-screen
-         at the fixed size (once per target)
-      5. when frameGate(stateGet()): capture the viewport as JPEG and
-         push it as a binary frame on the frame ws (reconnect lazily;
-         a send failure is logged, not fatal)
-      6. wait 1.0 / fps (via the stop event, so stop() is prompt)
+      4. window not yet settled for this target -> park it on the 3rd
+         monitor via the geometry offset (once per target)
+      5. wait 1.0 s (via the stop event, so stop() is prompt)
 
     The loop never dies: every step is try/except with a short wait, and
     a browser-down gap (IVR -> meeting restart) is survived by
-    re-querying /json and re-attaching to the new target.
+    re-querying /json and re-attaching to the new target (re-settling it).
     """
 
-    def __init__(self, cdpPort, wsUrl, width, height, stateGet,
-                 fps=5, jpegQuality=90):
+    def __init__(self, cdpPort, width, height, left, settleWait=1.0,
+                 mainTargetId=None):
         self.cdpPort = cdpPort
-        self.wsUrl = wsUrl
-        # Floor to even: the captured frame must be even on both axes for
-        # the H264 yuv420p encoder (libx264 rejects odd dimensions). A
-        # mis-sized capture (e.g. the chrome-shrunk viewport) must never
-        # reach the floor encoder.
+        # Floor to even: the x11grab capture must be even on both axes for
+        # the H264 yuv420p encoder (libx264 rejects odd dimensions).
         self.width, self.height = evenSize(width, height)
-        self.stateGet = stateGet
-        self.fps = fps
-        self.jpegQuality = jpegQuality
+        self.left = left
+        self.settleWait = settleWait
+        # The main (driver) window is also about:blank right after the
+        # driver is created (before loadPage navigates it). The keeper must
+        # never park it — only the mirror (a separate window). mainTargetId
+        # is the main window's CDP target id, excluded from picking.
+        self.mainTargetId = mainTargetId
         self._stop = threading.Event()
         self._thread = None
         self._cdp = None
         self._cdpTargetId = None
         self._cdpMid = [0]
         self._windowSettled = False
-        self._frameWs = None
 
     def start(self):
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
-        print("mirrorStream: started (cdp port %s, %dx%d, fps %s)"
-              % (self.cdpPort, self.width, self.height, self.fps), flush=True)
+        print("mirrorStream: started (cdp port %s, %dx%d at %d,0)"
+              % (self.cdpPort, self.width, self.height, self.left), flush=True)
 
     def stop(self):
         self._stop.set()
@@ -145,7 +154,6 @@ class MirrorStream:
                 target = self._pickTarget()
                 if target is None:
                     self._closeCdp()
-                    self._closeFrameWs()
                     self._stop.wait(0.5)
                     continue
                 if self._cdp is None or target.get("id") != self._cdpTargetId:
@@ -162,17 +170,9 @@ class MirrorStream:
                         self._closeCdp()
                         self._stop.wait(0.2)
                         continue
-                try:
-                    if frameGate(self.stateGet()):
-                        self._captureAndSend()
-                except Exception as e:
-                    print("mirrorStream: capture failed: %s" % e, flush=True)
-                    self._closeCdp()
-                    self._closeFrameWs()
-                self._stop.wait(1.0 / self.fps)
+                self._stop.wait(1.0)
         finally:
             self._closeCdp()
-            self._closeFrameWs()
 
     def _pickTarget(self):
         try:
@@ -181,7 +181,12 @@ class MirrorStream:
                 targets = json.loads(resp.read().decode("utf-8"))
         except Exception:
             return None
-        return pickMirrorTarget(targets)
+        for t in targets or []:
+            if isinstance(t, dict) and t.get("type") == "page" \
+                    and t.get("url") in MIRROR_URLS \
+                    and t.get("id") != self.mainTargetId:
+                return t
+        return None
 
     def _connectCdp(self, target):
         url = target.get("webSocketDebuggerUrl")
@@ -217,74 +222,62 @@ class MirrorStream:
                     raise RuntimeError(json.dumps(m["error"]))
                 return m.get("result", {})
 
+    def _measureViewport(self):
+        """The real content viewport (innerWidth, innerHeight) via CDP
+        Runtime.evaluate. Returns (0, 0) if the value is missing/empty."""
+        result = self._cdpCall("Runtime.evaluate", {
+            "expression": "JSON.stringify([innerWidth, innerHeight])"})
+        value = result.get("result", {}).get("value")
+        if not value:
+            return (0, 0)
+        try:
+            vw, vh = json.loads(value)
+        except (ValueError, TypeError):
+            return (0, 0)
+        return (vw, vh)
+
     def _settleWindow(self, target):
+        """Park the mirror window on the 3rd monitor via the geometry
+        offset: place at (left, 0) sized width x height, let Chrome's own
+        chrome settle, measure the real content viewport, then re-place
+        offset by the chrome so the CONTENT AREA lands exactly at
+        (left, 0) width x height (the chrome rides off-screen above the
+        monitor top). The chrome height varies between launches, so it is
+        measured at runtime, never hardcoded."""
         windowId = self._cdpCall(
             "Browser.getWindowForTarget", {"targetId": target.get("id")}
         ).get("windowId")
+        # 1. place the window at (left, 0) sized width x height.
         self._cdpCall("Browser.setWindowBounds", {
             "windowId": windowId,
-            "bounds": {"left": -5000, "top": 0,
+            "bounds": {"left": self.left, "top": 0,
                        "width": self.width, "height": self.height,
                        "windowState": "normal"},
         })
-        # Pin the layout viewport to exactly width x height. The window
-        # frame includes browser chrome (~35px title bar), so a plain
-        # captureScreenshot would grab the smaller viewport (e.g. 1280x685,
-        # an odd height libx264 yuv420p rejects). The override forces the
-        # page to lay out at the target size regardless of the window frame.
-        self._cdpCall("Emulation.setDeviceMetricsOverride", {
-            "width": self.width, "height": self.height,
-            "deviceScaleFactor": 1, "mobile": False,
-        })
+        # 2. let the window map + Chrome's own chrome settle.
+        self._stop.wait(self.settleWait)
+        # 3. measure the real content viewport (retry a too-early read).
+        vw = vh = 0
+        for _ in range(3):
+            vw, vh = self._measureViewport()
+            if vw > 0 and vh > 0:
+                break
+            self._stop.wait(0.5)
+        if vw <= 0 or vh <= 0:
+            raise RuntimeError("could not measure mirror viewport")
+        # 4. chrome = the window frame minus the content viewport.
+        chromeRight = self.width - vw
+        chromeTop = self.height - vh
+        # 5. re-place so the CONTENT AREA lands exactly at (left, 0)
+        #    width x height; the chrome rides off-screen above the top.
+        if chromeRight or chromeTop:
+            self._cdpCall("Browser.setWindowBounds", {
+                "windowId": windowId,
+                "bounds": {"left": self.left, "top": -chromeTop,
+                           "width": self.width + chromeRight,
+                           "height": self.height + chromeTop,
+                           "windowState": "normal"},
+            })
         self._windowSettled = True
-        print("mirrorStream: mirror window parked off-screen at %dx%d"
-              % (self.width, self.height), flush=True)
-
-    def _captureAndSend(self):
-        # Clip to the exact (even) target size: with the device-metrics
-        # override the layout viewport is width x height, and the clip
-        # guarantees the capture is exactly that — never the smaller
-        # chrome-shrunk window viewport (which produced the odd-height
-        # 1280x685 frame libx264 rejected). captureBeyondViewport renders
-        # the full clip region even when the off-screen window is too small
-        # to show it (headed mode: the window frame is only ~685px of the
-        # 720px layout).
-        result = self._cdpCall("Page.captureScreenshot",
-                               {"format": "jpeg", "quality": self.jpegQuality,
-                                "captureBeyondViewport": True,
-                                "clip": {"x": 0, "y": 0,
-                                         "width": self.width,
-                                         "height": self.height,
-                                         "scale": 1}})
-        data = result.get("data")
-        if data:
-            self._sendFrame(base64.b64decode(data))
-
-    def _sendFrame(self, frame):
-        if self._frameWs is None:
-            try:
-                self._frameWs = websocket.create_connection(
-                    self.wsUrl, timeout=5, suppress_origin=True)
-            except Exception as e:
-                # A connect failure is logged, not fatal: the next capture
-                # reconnects lazily. The CDP connection is still healthy —
-                # it is not torn down.
-                print("mirrorStream: frame connect failed: %s" % e, flush=True)
-                self._closeFrameWs()
-                return
-        try:
-            self._frameWs.send_binary(frame)
-        except Exception as e:
-            # A send failure is logged, not fatal: drop the (dead) frame ws
-            # so the next capture reconnects lazily. The CDP connection is
-            # still healthy — it is not torn down.
-            print("mirrorStream: frame send failed: %s" % e, flush=True)
-            self._closeFrameWs()
-
-    def _closeFrameWs(self):
-        if self._frameWs is not None:
-            try:
-                self._frameWs.close()
-            except Exception:
-                pass
-            self._frameWs = None
+        print("mirrorStream: mirror window parked at %d,0 (%dx%d content)"
+              % (self.left, self.width, self.height), flush=True)

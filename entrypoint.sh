@@ -178,6 +178,8 @@ if [[ "$AUDIO_ONLY" != "true" ]]; then
 
     IFS="x" read -r VID_W_APP VID_H_APP <<<$VID_SIZE_APP
     VID_WX2_APP=$(( 2*$VID_W_APP ))
+    IFS="x" read -r SLIDE_W SLIDE_H <<<$VID_SIZE_SLIDE
+    WEB_H=$(( VID_H_APP > SLIDE_H ? VID_H_APP : SLIDE_H ))
 
     mkdir -p /tmp/.X11-unix
     sudo chmod 1777 /tmp/.X11-unix
@@ -186,13 +188,22 @@ if [[ "$AUDIO_ONLY" != "true" ]]; then
     if [[ -z "$DISPLAY" ]]; then
         echo "Display ID, web browser " $DISPLAY_WEB | logParse -p "Xvfb"
         Xvfb $DISPLAY_WEB -screen 0 \
-            $VID_WX2_APP"x"$VID_H_APP"x"$PIX_DEPTH \
+            $(( VID_WX2_APP + SLIDE_W ))"x"$WEB_H"x"$PIX_DEPTH \
             +extension RANDR -noreset | logParse -p "Xvfb" &
         checkX $DISPLAY_WEB
         DISPLAY=$DISPLAY_WEB xrandr --setmonitor screen0 \
                 $VID_W_APP"/640x"$VID_H_APP"/360+0+0" screen | logParse -p "xrandr"
         DISPLAY=$DISPLAY_WEB xrandr --setmonitor screen1 \
                 $VID_W_APP"/640x"$VID_H_APP"/360+"$VID_W_APP"+0" none | logParse -p "xrandr"
+        DISPLAY=$DISPLAY_WEB xrandr --setmonitor screen2 \
+                $SLIDE_W"/640x"$SLIDE_H"/360+"$VID_WX2_APP"+0" none | logParse -p "xrandr"
+
+        cat > /root/.fluxbox/apps <<EOF
+[app] (title=gw-mirror)
+[Position] {$VID_WX2_APP 0}
+[Fullscreen] {yes}
+[end]
+EOF
 
         DISPLAY=$DISPLAY_WEB fluxbox | logParse -p "fluxbox" &
         DISPLAY=$DISPLAY_WEB unclutter -idle 1 &
