@@ -1,12 +1,24 @@
 class SlideStreamer {
     constructor(options = {}) {
         this.selector = options.selector;
+        // capture (default true, today's behavior) drives the legacy slide
+        // path: canvas of the share video -> JPEG -> WebSocket to the
+        // :8080 bridge. Stream mode passes capture:false — the 2nd screen
+        // is fed by the x11grab of the mirror window instead — but the
+        // force-style is kept either way: it pins the main-doc share video
+        // to 1920x1080 off-screen and drives the share stream's decode
+        // resolution, so the cross-realm mirror <video> renders crisply.
+        this.capture = options.capture !== false;
         this.fps = options.fps || 5;
         this.wsUrl = options.wsUrl || 'ws://localhost:8080/ws';
         this.jpegQuality = options.jpegQuality || 0.95;
 
-        this.canvas = document.createElement('canvas');
-        this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+        this.canvas = null;
+        this.ctx = null;
+        if (this.capture) {
+            this.canvas = document.createElement('canvas');
+            this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+        }
         this.ws = null;
         this.intervalId = null;
         this.currentVideo = null;
@@ -62,6 +74,11 @@ class SlideStreamer {
     }
 
     startStreaming(video) {
+        // capture off (stream mode): no canvas, no capture loop, no
+        // WebSocket — currentVideo is already set by checkState, and the
+        // 2nd screen is served by the x11grab of the mirror window, not by
+        // the bridge.
+        if (!this.capture) return;
         this.connectWebSocket();
         this.intervalId = setInterval(() => this.captureAndSend(), 1000 / this.fps);
     }

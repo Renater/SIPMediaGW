@@ -174,6 +174,24 @@ class PanelMirror {
         return this._tab && !this._tab.closed ? this._tab : null;
     }
 
+    /** The mirror document's share <video> element, or null when the tab is unusable. */
+    shareVideo() {
+        return this._tab && !this._tab.closed
+            ? this._tab.document.getElementById('share-video') : null;
+    }
+    /** During a share: hide the chat/participants columns, show the share video. */
+    showShareVideo() {
+        if (!this._tab || this._tab.closed) return;
+        this._tab.document.body.classList.add('sharing');
+    }
+    /** End of share: show the columns, hide the share video. */
+    hideShareVideo() {
+        if (!this._tab || this._tab.closed) return;
+        this._tab.document.body.classList.remove('sharing');
+        const v = this.shareVideo();
+        if (v) v.srcObject = null;
+    }
+
     /**
      * True while the participants column is enabled AND content remains
      * below the current viewport — the tablet's "scroll down" button
@@ -396,18 +414,29 @@ class PanelMirror {
                 : '#panel-mirror-host{display:flex;gap:8px;width:' + (panelWidth * 2 + 8) + 'px;height:100%;}' +
                   '.mirror-col{width:' + panelWidth + 'px;height:100%;overflow-y:auto;background:#111;}')
             : '#panel-mirror-host{width:' + panelWidth + 'px;height:100%;overflow-y:auto;}';
-        const body = this.panels
+        // Share mode: during a screen share the window shows the share
+        // content full-window instead of the columns. The video is hidden
+        // by default and shown by the body.sharing class (toggled by
+        // showShareVideo/hideShareVideo); its srcObject is assigned
+        // cross-realm from the main document's share video (visio.js).
+        // z-index 1 keeps it BELOW the speaker overlay (z-index 9999).
+        const share = '#share-video{display:none;position:fixed;inset:0;width:100%;height:100%;' +
+                      'object-fit:contain;background:#000;z-index:1;}' +
+                      'body.sharing #share-video{display:block;}' +
+                      'body.sharing #panel-mirror-host{display:none;}';
+        const body = (this.panels
             ? '<div id="panel-mirror-host">' +
               '<div class="mirror-col" id="mirror-chat"></div>' +
               '<div class="mirror-col" id="mirror-participants"></div>' +
               '</div>'
-            : '<div id="panel-mirror-host"></div>';
+            : '<div id="panel-mirror-host"></div>') +
+            '<video id="share-video" autoplay muted playsinline></video>';
         doc.open();
         doc.write(
             '<!doctype html><html><head><meta charset="utf-8">' +
             links.map(href => '<link rel="stylesheet" href="' + href + '">').join('') +
             '<style>html,body{margin:0;height:100%;background:#000;}' +
-            layout + placement +
+            layout + placement + share +
             '</style>' +
             '</head><body>' + body + '</body></html>'
         );

@@ -11,12 +11,17 @@ class Visio extends UIHelper{
         this.slideSelector = "video.lk-participant-media-video[data-lk-source='screen_share']";
         this.dualScreenOn = dualScreenOn.toLowerCase() == 'true';
         // Speaker-video overlay (key 7): the live tile selectors
-        // The app sets data-lk-audio-muted on the tile itself;
-        // the red badge rendered over it is a lagging decoration of the same state, 
-        // not a reliable marker.
+        // The app sets data-lk-audio-muted on the tile itself; 
+        // the red badge rendered over it is a lagging decoration 
+        // of the same state, not a reliable marker.
         this.speakerSelectors = {
             tileSel: ".lk-participant-tile",
             cameraSel: "video.lk-participant-media-video[data-lk-source='camera']",
+            // A share tile ("<name>'s screen") — the tile itself carries
+            // data-lk-source in the live app. The speaker lookup skips
+            // these (they share the sharer's identity but have no camera
+            // video); see SpeakerMirror._tileByKey/_shareTileByKey.
+            shareTileSel: "[data-lk-source='screen_share']",
             micMutedSel: '[data-lk-audio-muted="true"]',
             // Received-audio level detection (the app's
             // native speaking marker does not fire for the load, so the
@@ -333,11 +338,13 @@ class Visio extends UIHelper{
                 this.speakerMirror = new SpeakerMirror(this.panelMirror.tab(),
                     spkOpts);
                 this.speakerMirror.start();
-                // A share cycle destroyed + recreated the overlay: restore
-                // it to 'small' if it was active before the share (the
-                // user's ruling — at the end of a presentation the
-                // informational elements come back). 'full' is not
-                // restored: it would re-force the main-doc speaker video.
+                // A meeting restart destroyed + recreated the overlay (a
+                // share no longer does — the mirror window survives a
+                // share): restore it to 'small' if it was active before
+                // the restart (the user's ruling — at the end of a
+                // presentation the informational elements come back).
+                // 'full' is not restored: it would re-force the main-doc
+                // speaker video.
                 if (this._speakerWasActive) {
                     this.speakerMirror.setState('small');
                     this._speakerWasActive = false;
@@ -348,8 +355,9 @@ class Visio extends UIHelper{
     }
     stopPanelMirror() {
         // The overlay dies with the mirror window. Remember whether it was
-        // active so a share cycle (which destroys + recreates it) can
-        // restore it to 'small' instead of losing the user's key-7 state.
+        // active so a meeting restart (which destroys + recreates it — a
+        // share no longer does) can restore it to 'small' instead of
+        // losing the user's key-7 state.
         if (this.speakerMirror) {
             this._speakerWasActive = this.speakerMirror.state() !== 'off';
             this.speakerMirror.destroy();
@@ -366,6 +374,45 @@ class Visio extends UIHelper{
     }
     _mirrorRunning() {
         return this.panelMirror && this.panelMirror.state() === 'running';
+    }
+    /**
+     * The share-content pump (driven by the Python coordinator once per
+     * manageLayout tick — Browsing.managePanelMirror). While a share is
+     * active and the mirror runs, the mirror window shows the share
+     * content full-window: the main document's share video carries the
+     * share MediaStream as its srcObject, and that object is assigned
+     * cross-realm onto the mirror document's #share-video (the same
+     * spike-proven transport as the speaker overlay). The re-assign each
+     * tick is idempotent. When the share ends, the mirror goes back to
+     * the columns and the srcObject is cleared (hideShareVideo). No-op
+     * without the mirror (mono, or dual off) — and a not-yet-running or
+     * stale mirror is left untouched (the _shareWasActive flag keeps the
+     * end-of-share transition armed for when it starts running).
+     */
+    _syncShareVideo() {
+        if (!this.panelMirror) return;
+        const sharing = this.screenShareState ? this.screenShareState() : false;
+        // Tell the SpeakerMirror whether a share is active: while sharing the
+        // overlay is always the thumbnail — 'full' is unavailable (it would
+        // cover the shared content) and the key-7 cycle skips it. This also
+        // downgrades a pre-share 'full' to 'small' on the share-start edge
+        // (setShareActive is idempotent, so this is cheap to call per-tick).
+        // Replacing the old per-tick full->small revert, which trapped the
+        // cycle (the user could not unpin: 'full' was reverted to 'small'
+        // before the next key press).
+        if (this.speakerMirror) this.speakerMirror.setShareActive(sharing);
+        if (sharing) {
+            this._shareWasActive = true;
+            const pm = this.panelMirror;
+            if (pm.state() !== 'running') return;
+            pm.showShareVideo();
+            const mv = pm.shareVideo();
+            const sv = document.querySelector(this.slideSelector);
+            if (mv && sv && sv.srcObject && mv.srcObject !== sv.srcObject) mv.srcObject = sv.srcObject;   // cross-realm
+        } else if (this._shareWasActive) {
+            this._shareWasActive = false;   // share ended
+            this.panelMirror.hideShareVideo();
+        }
     }
     panelState() {
         // Visio's side panels (chat, participants, info) carry a data-attr
@@ -457,7 +504,7 @@ class Visio extends UIHelper{
         const panelKey = (name) => {
             if (mirrorRunning) {
                 if (name === 'participants') {
-                    // Ruling 2026-12-05: 5 is a cycle (open -> page down ->
+                    // 5 is a cycle (open -> page down ->
                     // close at the bottom); 3 stays a column toggle.
                     this.panelMirror.pageParticipants();
                 } else {

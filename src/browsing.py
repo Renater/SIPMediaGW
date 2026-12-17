@@ -186,22 +186,13 @@ class Browsing:
         pass
 
     def panelMirrorAction(self, state):
-        """Pure decision for the panel mirror, one call per manageLayout tick.
+        """Pure decision for the mirror window, one call per manageLayout tick.
 
-        state keys (read in-page by manageLayout): dualScreenOn, screenShared,
-        streamedSlide, mirrorOn, stale. panelOpen is no longer read
-        (re-ruled 2026-12-04): BY_DEFAULT joins arrive with no panel open,
-        so it cannot gate the start — and the mirror may run with no panel
-        mounted (empty columns, keys 3/5 fill them), so it cannot gate the
-        stop either. Share always wins: the mirror is never started while a
-        share is active, and is stopped if one starts mid-extract. Stale is
-        the only running-mirror stop besides master-off and share: the pump
-        only ever opens panels, so a legitimately panel-less mirror is not
-        a teardown case — it is the default BY_DEFAULT state.
+        The mirror window runs whenever dual screen is ON (a share no longer
+        stops it — during a share the window shows the share content, not the
+        chat/participants columns). It is stopped only when the master is off
+        (key 6) or the window goes stale.
         """
-        share = bool(state.get("screenShared") or state.get("streamedSlide"))
-        if share:
-            return "stop" if state.get("mirrorOn") else "noop"
         if not state.get("dualScreenOn"):
             return "stop" if state.get("mirrorOn") else "noop"
         if state.get("mirrorOn"):
@@ -211,10 +202,11 @@ class Browsing:
     def streamFloorAction(self, state, floorHeld):
         """Pure decision for the stream-mode floor: the floor FOLLOWS KEY 6
         (dualScreenOn). Held while the dual screen is on — the 2nd screen then
-        shows the mirror composite (or the share content, which takes over only
-        while key 6 is on — the SlideStreamer is itself gated on dualScreenOn) —
-        and released the moment key 6 is off, so the layout returns to mono even
-        if a share is active. screenShared is a CONTENT variant, not a floor
+        shows the mirror composite, which during a share displays the share
+        content (rendered inside the mirror window and captured by the same
+        x11grab) — and released the moment key 6 is off, so the layout returns
+        to mono even if a share is active. screenShared is a CONTENT variant,
+        not a floor
         gate: holding the floor on a share while key 6 is off would leave the
         2nd screen up with no content (the SlideStreamer is torn down), showing
         the logo. PURE; state carries dualScreenOn and floorHeld is the
@@ -230,12 +222,21 @@ class Browsing:
         if os.getenv("DUAL_SCREEN_LAYOUT") == "true":
             #if self.dualScreenOn ==True and self.slideSelector == None:
             slideRes = os.getenv("VID_SIZE_SLIDE", "1280x720")
+            # The canvas->JPEG->:8080-bridge capture is only consumed in
+            # EXTRACT mode. In stream mode the 2nd screen is fed by the
+            # x11grab of the mirror window, so the SlideStreamer runs with
+            # capture off — but it still injects the force-style on the
+            # main-doc share video (1920x1080, opacity 0), which drives the
+            # share stream's decode resolution so the cross-realm mirror
+            # <video> renders crisply.
+            capture = not self.streamMode
             js = """
             if (window.meeting.dualScreenOn && !window.meeting.slideStreamer) {
                 console.log('[INFO] Setting up dual screen layout...');
                 try {
                     meeting.slideStreamer = new SlideStreamer({
-                        selector: meeting.slideSelector
+                        selector: meeting.slideSelector,
+                        capture: arguments[1]
                     });
                     meeting.slideStreamer.start(arguments[0]);
                 } catch (error) {
@@ -252,19 +253,20 @@ class Browsing:
                 }
             }
             """
-            self.driver.execute_script(js, slideRes)
+            self.driver.execute_script(js, slideRes, capture)
             self.dualScreenLayout()
             self.managePanelMirror()
         else: # single screen layout by default (nothing to do)
             return
 
     def managePanelMirror(self):
-        # Adaptive dual screen, no-share mode: mirror the side panels
-        # (chat/participants) as columns into a second tab and reflow the
-        # main screen. The mirror may run with no panel mounted (BY_DEFAULT
-        # arrival — empty columns until keys 3/5 enable them); the decision
-        # is pure (panelMirrorAction, unit-tested) and this method only reads
-        # the state in-page and applies the action.
+        # Adaptive dual screen: mirror the side panels (chat/participants)
+        # as columns into a second tab and reflow the main screen; during a
+        # share the mirror window shows the share content instead. The
+        # mirror may run with no panel mounted (BY_DEFAULT arrival — empty
+        # columns until keys 3/5 enable them); the decision is pure
+        # (panelMirrorAction, unit-tested) and this method only reads the
+        # state in-page and applies the action.
         try:
             state = self.driver.execute_script(
                 "return meeting && { dualScreenOn: !!meeting.dualScreenOn, "
@@ -302,6 +304,22 @@ class Browsing:
                 return
             except WebDriverException as e:
                 print(f"Error stopping panel mirror: {e}", flush=True)
+        # Per-tick share pump: while a share is active the mirror window
+        # shows the share content — visio.js reads the main document's
+        # share video and assigns its srcObject cross-realm onto the
+        # mirror's #share-video (and hides it again when the share ends).
+        # The typeof guard keeps non-Visio modules (no _syncShareVideo)
+        # unaffected.
+        try:
+            self.driver.execute_script(
+                "if (meeting && typeof meeting._syncShareVideo === 'function') "
+                "meeting._syncShareVideo()")
+        except NoSuchWindowException:
+            print("Chromium window closed", flush=True)
+            self.driver = None
+            return
+        except WebDriverException as e:
+            print(f"Error syncing share video: {e}", flush=True)
 
     def checkStreamedSlide(self):
         if not self.driver:
@@ -364,10 +382,11 @@ class Browsing:
 
     def _manageSlideSource(self):
         """Stream mode: make the slide source follow the mirror. While the
-        panel mirror is live (and not stale, and no share is taking over the
-        2nd screen) the slide source is the x11grab of the 3rd virtual X
-        monitor where the mirror window sits; otherwise it is the bridge logo
-        MJPEG pull established in the IVR. The decision is pure
+        panel mirror is live (and not stale) the slide source is the x11grab of
+        the 3rd virtual X monitor where the mirror window sits — including
+        during a share, since the share content is shown in the mirror window
+        and the x11grab captures it; otherwise it is the bridge logo MJPEG pull
+        established in the IVR. The decision is pure
         (slideSourceAction, unit-tested) and this method only reads the state
         in-page and applies the action edge-triggered — the netcat /slidesrc
         is sent only on a change, never churned on a noop."""
@@ -539,18 +558,14 @@ class Browsing:
 def slideSourceAction(state, currentSource):
     """Pure decision for the stream-mode slide source: the source FOLLOWS THE
     MIRROR. It is the x11grab of the 3rd virtual X monitor (where the mirror
-    window sits) while the panel mirror is live — mirrorOn, not stale — and
-    no content is taking over the 2nd screen (a screen share or a streamed
-    slide shows on the composite itself, so grabbing it again would be
-    redundant); otherwise it is the bridge logo MJPEG pull. Missing state (an
-    empty dict, e.g. the driver is gone) reads as no mirror -> bridge. Edge
-    triggered: "x11grab" / "bridge" only when currentSource differs from the
-    wanted source, "noop" when it already matches. PURE; state carries
-    mirrorOn, stale, screenShared, streamedSlide and currentSource is the
-    coordinator's current belief ("x11grab" | "bridge" | None)."""
-    want = bool(state.get("mirrorOn")) \
-        and not state.get("stale") \
-        and not (state.get("screenShared") or state.get("streamedSlide"))
+    window sits) while the panel mirror is live — mirrorOn, not stale —
+    regardless of whether a share is active (the share content is shown IN the
+    mirror window, so the x11grab captures it); otherwise it is the bridge logo
+    MJPEG pull. Missing state (an empty dict, e.g. the driver is gone) reads as
+    no mirror -> bridge. Edge triggered: "x11grab" / "bridge" only when
+    currentSource differs from the wanted source, "noop" when it matches. PURE.
+    """
+    want = bool(state.get("mirrorOn")) and not state.get("stale")
     if want and currentSource != "x11grab":
         return "x11grab"
     if not want and currentSource != "bridge":

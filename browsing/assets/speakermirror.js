@@ -169,6 +169,15 @@ class SpeakerMirror {
         this._tab = mirrorWin;
         this.tileSel = options.tileSel;
         this.cameraSel = options.cameraSel;
+        // A share tile ("<name>'s screen"): during a screen share the live
+        // app keeps the sharer's camera tile AND adds a separate share
+        // tile that carries the SAME participant identity in its React
+        // fiber. The speaker lookup must never resolve to a share tile
+        // (it has no camera video and a "…'s screen" name) — see
+        // _tileByKey/_shareTileByKey. The tile itself carries the
+        // data-lk-source attribute in the live app.
+        this.shareTileSel = options.shareTileSel
+            || '[data-lk-source="screen_share"]';
         this.micMutedSel = options.micMutedSel;
         this.tickMs = options.tickMs || 500;
         this.audioSel = options.audioSel || 'audio.mic-audio';
@@ -191,6 +200,12 @@ class SpeakerMirror {
         this._taps = new Map();           // (track id | stream) -> { source, analyser, sink, buf, native? }
         this._room = null;                // the Room, once found (never cache null)
         this._state = 'off';
+        // True while a screen share is active (set by the visio.js pump).
+        // While sharing the 2nd screen shows the shared content, so the
+        // overlay is always the thumbnail: 'full' is unavailable (it would
+        // cover the slides) and the key-7 cycle skips it (off <-> small).
+        // See setShareActive/cycle/setState.
+        this._shareActive = false;
         this._timer = null;
         this._current = null;      // { tile, video, track } | null
         // Rule 2 (stickiness): the key of the last speaker we actually
@@ -214,23 +229,55 @@ class SpeakerMirror {
         return this._state;
     }
 
-    /** The action cycle: off -> small -> full -> off. Returns the new state. */
+    /**
+     * The action cycle. Without a share: off -> small -> full -> off.
+     * While a share is active: off -> small -> off — 'full' is SKIPPED
+     * (it would cover the shared content). Skipping rather than relying on
+     * a per-tick full->small downgrade keeps the user able to UNPIN (reach
+     * 'off') during a share: a per-tick revert would push 'full' back to
+     * 'small' before the next key press, trapping the cycle on 'small'.
+     * Returns the new state.
+     */
     cycle() {
-        this._state = { off: 'small', small: 'full', full: 'off' }[this._state];
+        const table = this._shareActive
+            ? { off: 'small', small: 'off' }          // full skipped
+            : { off: 'small', small: 'full', full: 'off' };
+        this._state = table[this._state] || 'off';
         this._applyState();
         return this._state;
     }
 
     /**
      * Set the overlay state directly: 'off' | 'small' | 'full'. Any
-     * other value is a no-op (returns null). Returns the new state.
+     * other value is a no-op (returns null). While a share is active,
+     * 'full' is treated as 'small' (full is unavailable — it would cover
+     * the shared content). Returns the new state.
      */
     setState(state) {
         if (state !== 'off' && state !== 'small' && state !== 'full')
             return null;
+        if (this._shareActive && state === 'full') state = 'small';
         this._state = state;
         this._applyState();
         return this._state;
+    }
+
+    /**
+     * Flag whether a screen share is active (called by the visio.js pump
+     * each tick). Idempotent: only the transitions act. On the false->true
+     * transition, a pre-share 'full' is downgraded to 'small' — a restored
+     * 'full' would cover the shared content and re-force the main-doc
+     * speaker video (the user's ruling). While sharing, the overlay is
+     * always the thumbnail (see cycle/setState).
+     */
+    setShareActive(on) {
+        on = !!on;
+        if (on === this._shareActive) return;   // idempotent: no re-apply
+        this._shareActive = on;
+        if (on && this._state === 'full') {
+            this._state = 'small';
+            this._applyState();
+        }
     }
 
     /** Idempotent: stop the watcher, detach the overlay video, remove the overlay. */
@@ -299,7 +346,15 @@ class SpeakerMirror {
             '#speaker-overlay.nameonly #speaker-nospeaker{display:none;}' +
             '#speaker-overlay.nameonly #speaker-name{left:50%;top:50%;' +
             'bottom:auto;transform:translate(-50%,-50%);font-size:18px;' +
-            'padding:6px 16px;text-align:center;white-space:nowrap;}';
+            'padding:6px 16px;text-align:center;white-space:nowrap;}' +
+            // During a share (body.sharing — toggled by PanelMirror's
+            // showShareVideo/hideShareVideo) the name-only chip sits
+            // top-right (a corner) instead of covering the middle of the
+            // slides.
+            'body.sharing #speaker-overlay.nameonly #speaker-name{' +
+            'right:8px;left:auto;top:8px;bottom:auto;transform:none;' +
+            'font-size:14px;padding:2px 8px;text-align:left;' +
+            'white-space:normal;}';
         doc.head.appendChild(style);
         const o = doc.createElement('div');
         o.id = 'speaker-overlay';
@@ -363,6 +418,13 @@ class SpeakerMirror {
                 if (tile)
                     return { tile: tile, video: null, track: null,
                              nameOnly: true };   // 2. detected, no camera
+                // 2b. detected, no camera tile, but a share tile exists for
+                //     the same participant (sharer, camera off): name-only,
+                //     with _tick's name sync cleaning the "…'s screen" name.
+                const shareTile = this._shareTileByKey(key, tiles);
+                if (shareTile)
+                    return { tile: shareTile, video: null, track: null,
+                             nameOnly: true, fromShareTile: true };
                 return null;                 // stale key -> no active speaker
             }
             // Nobody is detected as speaking (silent gap):
@@ -375,9 +437,26 @@ class SpeakerMirror {
         return this._firstVideoMicSpeaker(tiles);       // legacy
     }
 
-    /** The tile matching `key` (whatever its camera state), else null. */
+    /** The tile matching `key` (whatever its camera state), else null.
+     *  Share tiles are NEVER returned: during a share the sharer's share
+     *  tile carries the same identity as their camera tile and can come
+     *  first in DOM order — resolving to it would show a "…'s screen"
+     *  name and no camera video. */
     _tileByKey(key, tiles) {
         for (const tile of tiles) {
+            if (tile.matches(this.shareTileSel)) continue;
+            if (this._keyOf(tile) === key) return tile;
+        }
+        return null;
+    }
+
+    /** The sharer's SHARE tile matching `key`, else null. Used only as a
+     *  last resort when the sharer has no camera tile (camera off) but is
+     *  sharing: it yields a name-only overlay, and _tick's name sync
+     *  strips the "…'s screen" suffix the share tile carries. */
+    _shareTileByKey(key, tiles) {
+        for (const tile of tiles) {
+            if (!tile.matches(this.shareTileSel)) continue;
             if (this._keyOf(tile) === key) return tile;
         }
         return null;
@@ -756,7 +835,13 @@ class SpeakerMirror {
             ? this._tab.document.getElementById('speaker-name') : null;
         if (nm) {
             const n = sp ? sp.tile.querySelector(this.nameSel) : null;
-            const name = n ? n.textContent.trim() : '';
+            let name = n ? n.textContent.trim() : '';
+            // A name read from a share tile (fromShareTile) carries the
+            // live app's "<name>'s screen" label — show the clean
+            // participant name. The apostrophe may be straight (U+0027) or
+            // typographic (U+2019), so match both.
+            if (sp && sp.fromShareTile)
+                name = name.replace(/['\u2019]s screen$/i, '');
             if (nm.textContent !== name) nm.textContent = name;
         }
         this._syncForce();
