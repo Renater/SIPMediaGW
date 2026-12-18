@@ -42,8 +42,8 @@ class PanelMirror {
         this.windowName = options.windowName || 'panel-mirror';
         this.width = options.width || 400;
         this.height = options.height || 780;
-        // Stream mode: the columns flex to fill the whole (explicitly
-        // sized) mirror window instead of the fixed 740px layout.
+        // Stream-mode flag: kept for API compatibility — the dual layout
+        // is now always fluid, so fill no longer changes the CSS.
         this.fill = !!options.fill;
         this.debounceMs = options.debounceMs || 120;
         // Dual mode: when `panels` is given, the mirror shows one column per
@@ -61,7 +61,7 @@ class PanelMirror {
         this._enabled = {};
         this._enabledSynced = false;
         if (this.panels) {
-            if (!options.width) this.width = 740;   // 2 x 360px columns + gap + padding
+            if (!options.width) this.width = 740;   // 2 panel columns + the rail + padding (fluid)
             for (const p of this.panels) this._enabled[p.name] = false;
         }
         // The opener is injectable so tests can simulate a blocked popup;
@@ -161,6 +161,116 @@ class PanelMirror {
         if (name === 'participants') this._participantsScroll = 0;
         const p = this.panels && this.panels.find(x => x.name === name);
         if (p && p.isOpen()) this._schedulePush();
+    }
+
+    /** The mirror document, null when the tab is unusable. */
+    _doc() {
+        return this._tab && !this._tab.closed ? this._tab.document : null;
+    }
+
+    /**
+     * The rail's speaker slot (#rail-speaker) element, or null when the
+     * tab is unusable — SpeakerMirror renders the live speaker into its
+     * #slot-* DOM (video, name chip, placeholder).
+     */
+    speakerSlot() {
+        const doc = this._doc();
+        return doc ? doc.getElementById('rail-speaker') : null;
+    }
+
+    /**
+     * Render the rail's info card (#rail-info) from
+     * info = {name, web, sip, phone, code, labels} with
+     * labels = {meeting, web, sip, phone, code} (all strings).
+     * An empty web hides its label+value pair; an empty phone hides the
+     * whole phone row; a phone without a code hides the code line.
+     * setRailInfo(null) hides the card. The card structure is rebuilt
+     * from the template on each call (idempotent) and every value is
+     * assigned via textContent only.
+     */
+    setRailInfo(info) {
+        const doc = this._doc();
+        const card = doc ? doc.getElementById('rail-info') : null;
+        if (!card) return;
+        if (!info) { card.hidden = true; return; }
+        card.hidden = false;
+        card.innerHTML =
+            '<div class="ri-label" id="ri-label-meeting"></div>' +
+            '<div class="ri-value" id="ri-name"></div>' +
+            '<div id="ri-web-row">' +
+            '<div class="ri-label" id="ri-label-web"></div>' +
+            '<div class="ri-value mono" id="ri-web"></div></div>' +
+            '<div class="ri-label" id="ri-label-sip"></div>' +
+            '<div class="ri-value mono" id="ri-sip"></div>' +
+            '<div id="ri-phone-row">' +
+            '<div class="ri-label" id="ri-label-phone"></div>' +
+            '<div class="ri-value mono" id="ri-phone"></div>' +
+            '<div class="ri-value mono" id="ri-code"></div></div>';
+        const L = info.labels || {};
+        doc.getElementById('ri-label-meeting').textContent = L.meeting;
+        doc.getElementById('ri-name').textContent = info.name;
+        if (info.web) {
+            doc.getElementById('ri-label-web').textContent = L.web;
+            doc.getElementById('ri-web').textContent = info.web;
+        } else {
+            doc.getElementById('ri-web-row').style.display = 'none';
+        }
+        doc.getElementById('ri-label-sip').textContent = L.sip;
+        doc.getElementById('ri-sip').textContent = info.sip;
+        if (info.phone) {
+            doc.getElementById('ri-label-phone').textContent = L.phone;
+            doc.getElementById('ri-phone').textContent = info.phone;
+            if (info.code) {
+                doc.getElementById('ri-code').textContent = L.code + ' : ' + info.code;
+            } else {
+                doc.getElementById('ri-code').style.display = 'none';
+            }
+        } else {
+            doc.getElementById('ri-phone-row').style.display = 'none';
+        }
+    }
+
+    /**
+     * Render the rail's QR card (#rail-qr) from
+     * qr = {imgB64, code, host, labels} with labels = {title, code}.
+     * The image src is a data URL (base64 — no HTML). setQr(null) hides
+     * the card.
+     */
+    setQr(qr) {
+        const doc = this._doc();
+        const card = doc ? doc.getElementById('rail-qr') : null;
+        if (!card) return;
+        if (!qr) { card.hidden = true; return; }
+        card.hidden = false;
+        card.innerHTML =
+            '<img id="qr-img" alt="">' +
+            '<div>' +
+            '<div class="qr-title" id="qr-title"></div>' +
+            '<div class="qr-code"><span id="qr-code-label"></span> <b id="qr-code"></b></div>' +
+            '<div class="qr-host" id="qr-host"></div></div>';
+        const L = qr.labels || {};
+        doc.getElementById('qr-img').src = 'data:image/png;base64,' + qr.imgB64;
+        doc.getElementById('qr-title').textContent = L.title;
+        doc.getElementById('qr-code-label').textContent = L.code;
+        doc.getElementById('qr-code').textContent = qr.code;
+        doc.getElementById('qr-host').textContent = qr.host;
+    }
+
+    /**
+     * Render the rail's DTMF card (#rail-dtmf) from d = {img, label}
+     * (img = data URL). setDtmf(null) hides the card.
+     */
+    setDtmf(d) {
+        const doc = this._doc();
+        const card = doc ? doc.getElementById('rail-dtmf') : null;
+        if (!card) return;
+        if (!d) { card.hidden = true; return; }
+        card.hidden = false;
+        card.innerHTML =
+            '<div class="dtmf-title" id="dtmf-title"></div>' +
+            '<img id="dtmf-img" alt="">';
+        doc.getElementById('dtmf-title').textContent = d.label;
+        doc.getElementById('dtmf-img').src = d.img;
     }
 
     /** The mirror tab's column element, null when the tab is unusable. */
@@ -305,11 +415,17 @@ class PanelMirror {
         this._source = source;
         this._stale = false;
         if (this.panels && !this._enabledSynced) {
-            // First start: the mirror reflects the main window — the open
-            // panel's column is enabled, nothing open → all columns empty.
+            // First start, dual mode (panels.length > 1): both columns are
+            // enabled by default — intrinsic to dual-screen mode,
+            // regardless of the main window's state (a BY_DEFAULT arrival
+            // has no panel mounted, yet the second screen still shows
+            // chat + participants). The pump then keeps both columns live
+            // (it flips the mounted panel); the user can still close a
+            // column via key 3/5 or the tablet. A single-panel `panels`
+            // config keeps the old behavior (the open panel's column only).
             // Once per instance: 3/5 toggles and stale restarts must not
             // re-sync (the coordinator reuses the same instance).
-            for (const p of this.panels) this._enabled[p.name] = p.isOpen();
+            for (const p of this.panels) this._enabled[p.name] = p.isOpen() || this.panels.length > 1;
             this._enabledSynced = true;
         }
         this._push();
@@ -403,16 +519,43 @@ class PanelMirror {
         // .lk-video-conference ancestor, so a descendant selector built
         // from this.selector would never match.
         const placement = this.panels
-            ? '.mirror-col > *{position:static !important;}'
+            ? '.mirror-col > *{position:static !important;width:100% !important;}'
             : '#panel-mirror-host > *{position:static !important;}';
+        // The right rail (dual mode only): the speaker slot is live —
+        // SpeakerMirror renders the live speaker into its #slot-* DOM; the
+        // info/QR/DTMF cards are set by setRailInfo/setQr/setDtmf (wired
+        // from visio.js) and start hidden. Card values follow the cockpit
+        // mockup.
+        const rail =
+            '.rail-card{background:#fff;border-radius:6px;color:#1B1B24;padding:10px 13px;box-sizing:border-box;}' +
+            '.rail-card[hidden]{display:none !important;}' +
+            '#rail-speaker{flex:1;background:#E3E7EC;position:relative;overflow:hidden;}' +
+            '#slot-video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;}' +
+            '#slot-name{position:absolute;bottom:0;left:0;right:0;background:rgba(0,0,0,0.6);color:#fff;font-size:13px;padding:4px 10px;}' +
+            '#slot-placeholder{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:#5A607A;font-weight:600;font-size:13px;}' +
+            '#rail-speaker.speaking #slot-placeholder{display:none;}' +
+            '#rail-speaker.nospeaker #slot-video{visibility:hidden;}' +
+            '#rail-speaker.nameonly #slot-video{visibility:hidden;}' +
+            '#rail-speaker.nameonly #slot-name{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);padding:6px 14px;border-radius:4px;}' +
+            '.ri-label{font-size:11px;font-weight:700;color:#2B2E73;margin-top:8px;}' +
+            '.ri-value{font-size:12px;margin-top:1px;word-break:break-all;}' +
+            '.ri-value.mono{font-family:Consolas,"DejaVu Sans Mono",monospace;font-size:11px;}' +
+            '#rail-qr{display:flex;align-items:center;gap:12px;}' +
+            '#qr-img{width:84px;height:84px;flex:0 0 auto;}' +
+            '.qr-title{font-size:13px;font-weight:700;color:#2B2E73;}' +
+            '.qr-code{font-size:12px;}' +
+            '.qr-code b{letter-spacing:1px;}' +
+            '.qr-host{font-size:11px;color:#2B2E73;}' +
+            '.dtmf-title{font-size:13px;font-weight:700;color:#2B2E73;margin-bottom:6px;}' +
+            '#dtmf-img{width:100%;display:block;}';
         const layout = this.panels
-            ? (this.fill
-                // Stream mode: the window has an explicit size — the two
-                // columns share it instead of the fixed panel widths.
-                ? '#panel-mirror-host{display:flex;gap:8px;width:100%;height:100%;}' +
-                  '.mirror-col{flex:1;min-width:0;height:100%;overflow-y:auto;background:#111;}'
-                : '#panel-mirror-host{display:flex;gap:8px;width:' + (panelWidth * 2 + 8) + 'px;height:100%;}' +
-                  '.mirror-col{width:' + panelWidth + 'px;height:100%;overflow-y:auto;background:#111;}')
+            // The dual layout is always fluid: the two panel columns share
+            // the window with the rail (the mirror window may be fullscreen
+            // — the x11grab source — so fixed widths would leave dead space).
+            ? '#panel-mirror-host{display:flex;gap:8px;padding:8px;width:100%;height:100%;background:#000;box-sizing:border-box;}' +
+              '.mirror-col{flex:1;min-width:0;height:100%;overflow-y:auto;background:#111;}' +
+              '#mirror-rail{width:26%;min-width:220px;max-width:320px;display:flex;flex-direction:column;gap:8px;}' +
+              rail
             : '#panel-mirror-host{width:' + panelWidth + 'px;height:100%;overflow-y:auto;}';
         // Share mode: during a screen share the window shows the share
         // content full-window instead of the columns. The video is hidden
@@ -424,10 +567,30 @@ class PanelMirror {
                       'object-fit:contain;background:#000;z-index:1;}' +
                       'body.sharing #share-video{display:block;}' +
                       'body.sharing #panel-mirror-host{display:none;}';
+        // The rail's static markup: the speaker slot (empty until
+        // SpeakerMirror renders into it) and the three data cards (empty
+        // and hidden until their setters run).
+        const railHtml =
+            '<div id="mirror-rail">' +
+            '<div class="rail-card" id="rail-speaker">' +
+            '<video id="slot-video" autoplay muted playsinline></video>' +
+            '<div id="slot-name"></div>' +
+            '<div id="slot-placeholder">' +
+            '<svg width="38" height="38" viewBox="0 0 24 24">' +
+            '<circle cx="12" cy="8" r="4.5" fill="none" stroke="#9AA0B8" stroke-width="1.6"/>' +
+            '<path d="M4 20c0-4.4 3.6-7 8-7s8 2.6 8 7" fill="none" stroke="#9AA0B8" stroke-width="1.6"/>' +
+            '</svg>' +
+            '<span>no active speaker</span></div>' +
+            '</div>' +
+            '<div class="rail-card" id="rail-info" hidden></div>' +
+            '<div class="rail-card" id="rail-qr" hidden></div>' +
+            '<div class="rail-card" id="rail-dtmf" hidden></div>' +
+            '</div>';
         const body = (this.panels
             ? '<div id="panel-mirror-host">' +
               '<div class="mirror-col" id="mirror-chat"></div>' +
               '<div class="mirror-col" id="mirror-participants"></div>' +
+              railHtml +
               '</div>'
             : '<div id="panel-mirror-host"></div>') +
             '<video id="share-video" autoplay muted playsinline></video>';

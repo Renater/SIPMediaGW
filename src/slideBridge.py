@@ -87,9 +87,20 @@ async def mjpegHandler(request):
     return streamResponse
 
 
+async def setlogoHandler(request):
+    """Replace the idle logo frame from the request body (JPEG bytes)."""
+    data = await request.read()
+    if not data:
+        return web.Response(status=400)
+    global logoFrame
+    logoFrame = data
+    return web.Response(status=204)
+
+
 app = web.Application()
 app.router.add_get("/ws", wsHandler)
 app.router.add_get("/", mjpegHandler)
+app.router.add_post("/setlogo", setlogoHandler)
 
 if __name__ == "__main__":
     web.run_app(app, host="0.0.0.0", port=8080)

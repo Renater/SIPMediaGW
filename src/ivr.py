@@ -11,6 +11,7 @@ import qrcode
 import base64
 import subprocess
 import requests
+import ivrscreen
 from io import BytesIO
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
@@ -75,13 +76,7 @@ class IVR:
 
     def readPairingCode(self, driver):
         try:
-            pairingCode = ''
-            with open('/etc/environment') as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith('PAIRING_CODE='):
-                        pairingCode = line.split('=', 1)[1].strip().strip('"\'')
-                        break
+            pairingCode = self._pairing_code_from_env()
             lastPairingInfo = driver.execute_script("return window.pairingInfo;")
             if lastPairingInfo and lastPairingInfo.get('pairingCode') == pairingCode:
                 return
@@ -122,8 +117,42 @@ class IVR:
             except Exception:
                 # best-effort, ignore if driver not ready
                 pass
+            # Only reached on first load or a code change (the early-return
+            # guard above): push the composed frame in sync with the QR.
+            self._push_second_screen_qr(pairingInfo.get("qrCodeB64", ""), pairingCode, pairingInfo.get("pairingUrl", ""))
         except Exception:
             pass
+
+    def _pairing_code_from_env(self):
+        pairingCode = ''
+        with open('/etc/environment') as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith('PAIRING_CODE='):
+                    pairingCode = line.split('=', 1)[1].strip().strip('"\'')
+                    break
+        return pairingCode
+
+    def _logo_bytes(self):
+        # The slide logo, read once and cached for the QR pushes.
+        if getattr(self, '_logoBytes', None) is None:
+            logoFile = os.path.join(os.path.dirname(os.path.normpath(__file__)),
+                                    '../browsing/assets/logo_slide.jpeg')
+            with open(logoFile, "rb") as f:
+                self._logoBytes = f.read()
+        return self._logoBytes
+
+    def _push_second_screen_qr(self, qr_b64, code, url=""):
+        # The second (slide) screen shows the logo+QR frame in streamMode;
+        # best-effort, a down bridge must never crash the IVR loop.
+        if not self.streamMode or not qr_b64:
+            return
+        try:
+            jpeg = ivrscreen.compose_frame(self._logo_bytes(), qr_b64, code, url)
+            requests.post("http://127.0.0.1:8080/setlogo", data=jpeg,
+                          headers={"Content-Type": "image/jpeg"}, timeout=2)
+        except Exception as e:
+            print("IVR: second screen QR push failed: {}".format(e), flush=True)
 
     def setUrl(self):
         configFile = os.path.join(os.path.dirname(os.path.normpath(__file__)), '../browsing/assets/config.json')

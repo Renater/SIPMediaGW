@@ -1,3 +1,31 @@
+// 2nd-screen right rail: the labels visio.js passes to PanelMirror's rail
+// setters (setRailInfo/setQr/setDtmf). The gateway-injected mirrorCfg.rail
+// carries only the DATA (meeting name/sip, DTMF image); the labels come
+// from the app's lang here (the gateway does not know the app's locales).
+// An unknown lang falls back to fr.
+const RAIL_LABELS = {
+    fr: {
+        meeting: "Nom de la réunion",
+        web: "Depuis un ordinateur",
+        sip: "Depuis une salle de visioconférence (SIP)",
+        phone: "Par téléphone",
+        code: "Code",
+        qrTitle: "Piloter depuis votre téléphone",
+        qrCode: "Code",
+        dtmf: "Menu DTMF"
+    },
+    en: {
+        meeting: "Meeting name",
+        web: "From a computer",
+        sip: "From a video conference room (SIP)",
+        phone: "By phone",
+        code: "Code",
+        qrTitle: "Control from your phone",
+        qrCode: "Code",
+        dtmf: "DTMF menu"
+    }
+};
+
 class Visio extends UIHelper{
     constructor(domain, roomName, displayName, lang, prompts, token, audioOnly, dualScreenOn) {
         super();
@@ -10,6 +38,16 @@ class Visio extends UIHelper{
         this.passwordPrompt = JSON.parse(prompts)[lang]['password'];
         this.slideSelector = "video.lk-participant-media-video[data-lk-source='screen_share']";
         this.dualScreenOn = dualScreenOn.toLowerCase() == 'true';
+        // Rail QR card: the last pairingCode pushed to the mirror document
+        // (the per-tick pump re-pushes only on a change; a stop clears it so
+        // the next start re-pushes into the fresh document).
+        this._lastQrCode = '';
+        // Rail info card: the one-shot phone read from the app's info
+        // panel (see _fetchPhoneInfo) — {phone, code} or null until it
+        // resolves; the number is static for the meeting's lifetime, so
+        // it is cached and never re-read.
+        this._phoneInfo = null;
+        this._phoneFetching = false;
         // Speaker-video overlay (key 7): the live tile selectors
         // The app sets data-lk-audio-muted on the tile itself; 
         // the red badge rendered over it is a lagging decoration 
@@ -340,14 +378,29 @@ class Visio extends UIHelper{
                 this.speakerMirror.start();
                 // A meeting restart destroyed + recreated the overlay (a
                 // share no longer does — the mirror window survives a
-                // share): restore it to 'small' if it was active before
-                // the restart (the user's ruling — at the end of a
-                // presentation the informational elements come back).
-                // 'full' is not restored: it would re-force the main-doc
-                // speaker video.
-                if (this._speakerWasActive) {
-                    this.speakerMirror.setState('small');
-                    this._speakerWasActive = false;
+                // share): restore 'full' if it was established before the
+                // restart (the user's ruling — at the end of a
+                // presentation the speaker video comes back). The 'slot'
+                // default needs no restore.
+                if (this._speakerWasFull) {
+                    this.speakerMirror.setState('full');
+                    this._speakerWasFull = false;
+                }
+            }
+            // The right rail's meeting-info + DTMF cards (gateway data +
+            // the app's labels/web URL). The mirror document is rebuilt on
+            // every start, so the rail is re-applied on every start.
+            if (cfg.rail) {
+                const labels = RAIL_LABELS[this.lang] || RAIL_LABELS.fr;
+                this.panelMirror.setDtmf(cfg.rail.dtmf
+                    ? { img: cfg.rail.dtmf, label: labels.dtmf }
+                    : null);
+                this._applyRailInfo();
+                // One-shot phone read from the app's info panel: runs
+                // after the rail is applied — it re-applies the card
+                // (with the phone row) once the read resolves.
+                if (cfg.rail.info) {
+                    this._fetchPhoneInfo();
                 }
             }
         }
@@ -355,14 +408,19 @@ class Visio extends UIHelper{
     }
     stopPanelMirror() {
         // The overlay dies with the mirror window. Remember whether it was
-        // active so a meeting restart (which destroys + recreates it — a
-        // share no longer does) can restore it to 'small' instead of
-        // losing the user's key-7 state.
+        // 'full' so a meeting restart (which destroys + recreates it — a
+        // share no longer does) can restore it instead of losing the
+        // user's key-7 state ('slot' is the default — nothing to restore).
         if (this.speakerMirror) {
-            this._speakerWasActive = this.speakerMirror.state() !== 'off';
+            this._speakerWasFull = this.speakerMirror.state() === 'full';
             this.speakerMirror.destroy();
             this.speakerMirror = null;
         }
+        // The rail's QR card dies with the mirror document: clear the
+        // last-synced code so the next start re-pushes the current pairing
+        // into the fresh document (a skipped re-push would leave the card
+        // hidden while pairing is still active).
+        this._lastQrCode = '';
         if (this.panelMirror) {
             this.panelMirror.stop();
         }
@@ -374,6 +432,136 @@ class Visio extends UIHelper{
     }
     _mirrorRunning() {
         return this.panelMirror && this.panelMirror.state() === 'running';
+    }
+    /**
+     * The rail's QR card (driven by the per-tick share pump). Reads
+     * window.pairingInfo (the app's pairing state) and, only when the
+     * pairing code CHANGES (this._lastQrCode), re-renders the card: a
+     * pairing without a QR image, or no pairing at all, hides it. No-op
+     * unless the mirror runs.
+     */
+    _syncRail() {
+        if (!this._mirrorRunning()) return;
+        const qr = window.pairingInfo;
+        const code = qr ? qr.pairingCode : '';
+        if (code === this._lastQrCode) return;
+        this._lastQrCode = code;
+        if (!qr || !qr.qrCodeB64) {
+            this.panelMirror.setQr(null);
+            return;
+        }
+        const labels = RAIL_LABELS[this.lang] || RAIL_LABELS.fr;
+        let host = '';
+        const m = (qr.pairingUrl || '').match(/^https?:\/\/([^\/]+)/);
+        if (m) host = m[1];
+        this.panelMirror.setQr({
+            imgB64: qr.qrCodeB64,
+            code: qr.pairingCode,
+            host: host,
+            labels: { title: labels.qrTitle, code: labels.qrCode }
+        });
+    }
+    /**
+     * The rail's info card: the gateway data (mirrorCfg.rail.info —
+     * meeting name/sip) + the app's labels and web URL + the one-shot
+     * phone read (this._phoneInfo — empty until it resolves). The
+     * mirror document is rebuilt on every start, so startPanelMirror
+     * re-applies it on every start; _fetchPhoneInfo re-applies it once
+     * the phone read resolves.
+     */
+    _applyRailInfo() {
+        const cfg = this.mirrorCfg || {};
+        if (!cfg.rail || !cfg.rail.info) return;
+        const labels = RAIL_LABELS[this.lang] || RAIL_LABELS.fr;
+        const phoneInfo = this._phoneInfo || {};
+        this.panelMirror.setRailInfo({
+            name: cfg.rail.info.name,
+            sip: cfg.rail.info.sip,
+            web: this.roomName ? location.origin + '/' + this.roomName : '',
+            phone: phoneInfo.phone || '',
+            code: phoneInfo.code || '',
+            labels: {
+                meeting: labels.meeting,
+                web: labels.web,
+                sip: labels.sip,
+                phone: labels.phone,
+                code: labels.code
+            }
+        });
+    }
+    /**
+     * One-shot: open the app's info panel, read the phone number +
+     * access code (_readPhoneInfo), cache it (this._phoneInfo — the
+     * number is static for the meeting's lifetime, so a cached read is
+     * never repeated), and re-apply the rail card with the phone row.
+     * The pump is held for the read: it flips the panel the app has
+     * mounted, and would flip the info panel away mid-read;
+     * _releasePhoneFetch() is the single release point (every exit
+     * path), and that release is what lets the rotation resume.
+     */
+    _fetchPhoneInfo() {
+        if (this._phoneInfo || this._phoneFetching) return;
+        if (!this._mirrorRunning()) return;
+        const btn = document.querySelector('[data-attr*="controls-info-closed"]');
+        if (!btn) return;
+        this._phoneFetching = true;
+        this.panelMirror.setSendHold(true);
+        btn.click();
+        const start = Date.now();
+        // Each timeout is one-shot: an exit path simply never schedules
+        // the next tick, so the poller stops by construction. First tick
+        // ~200 ms (the app's panel swap takes ~70 ms), then 150 ms.
+        const tick = (delay) => {
+            setTimeout(() => {
+                const info = this._readPhoneInfo();
+                if (info) {
+                    this._phoneInfo = info;
+                    this._releasePhoneFetch();
+                    this._applyRailInfo();
+                    return;
+                }
+                if (Date.now() - start >= 3000 || !this._mirrorRunning()) {
+                    this._releasePhoneFetch();
+                    return;
+                }
+                tick(150);
+            }, delay);
+        };
+        tick(200);
+    }
+    /**
+     * Read the phone number + access code from the mounted info panel:
+     * the first two <p> elements of the side aside that carry a
+     * <strong> child (the URL <p> has none, so it is excluded). Each
+     * value is the <p>'s textContent minus its FIRST <strong>'s text,
+     * trimmed — the labels are localized (a French deployment reads
+     * differently), so the parse never matches label text, only
+     * structure. {phone, code}, or null when the info panel is not
+     * mounted, the block is absent, or the phone is empty.
+     */
+    _readPhoneInfo() {
+        if (!document.querySelector('[data-attr="controls-info-open"]')) return null;
+        const aside = document.querySelector('.lk-video-conference aside');
+        if (!aside) return null;
+        const ps = [...aside.querySelectorAll('p')]
+            .filter(p => p.querySelector('strong'));
+        if (ps.length < 2) return null;
+        const value = (p) =>
+            p.textContent.replace(p.querySelector('strong').textContent, '').trim();
+        const phone = value(ps[0]);
+        if (!phone) return null;
+        return { phone: phone, code: value(ps[1]) };
+    }
+    /**
+     * The single release point for the phone read: clear the in-flight
+     * flag and resume the pump (setSendHold(false) is a safe no-op —
+     * also on a stopped mirror).
+     */
+    _releasePhoneFetch() {
+        this._phoneFetching = false;
+        if (this.panelMirror) {
+            this.panelMirror.setSendHold(false);
+        }
     }
     /**
      * The share-content pump (driven by the Python coordinator once per
@@ -391,6 +579,7 @@ class Visio extends UIHelper{
      */
     _syncShareVideo() {
         if (!this.panelMirror) return;
+        this._syncRail();
         const sharing = this.screenShareState ? this.screenShareState() : false;
         // Tell the SpeakerMirror whether a share is active: while sharing the
         // overlay is always the thumbnail — 'full' is unavailable (it would
@@ -524,8 +713,9 @@ class Visio extends UIHelper{
             panelKey('participants');
         if (key == "6")
             this.dualScreenOn = !this.dualScreenOn;
-        // 7: the speaker-video overlay cycle (small -> full -> off),
-        // only while the dual mirror runs — no-op otherwise.
+        // 7: the speaker-video cycle (non-share: slot -> full -> slot;
+        // share: off <-> small), only while the dual mirror runs —
+        // no-op otherwise.
         if (key == "7") {
             if (mirrorRunning && this.speakerMirror) {
                 this.speakerMirror.cycle();

@@ -20,6 +20,29 @@ def streamModeEnabled(dualLayout, mirrorStream):
     (MIRROR_STREAM alone does nothing)."""
     return dualLayout == "true" and mirrorStream == "true"
 
+def mirrorRailConfig(room, config, dtmfB64):
+    """PURE rail config for the 2nd screen (window.meeting.mirrorCfg.rail):
+    the meeting info (name + SIP address) and the DTMF pad image. sip =
+    '<pos>.<roomName>@<domain>' where pos is the 1-based position of the
+    FIRST entry in config['webrtc_domains'] (dict order) whose domain
+    matches the room's webrtc_domain; entries without a domain key and
+    non-dict entries are skipped but still count in the position. No
+    match, config None, or empty roomName/domain -> '<roomName>@<domain>'
+    without prefix (never raises on missing keys)."""
+    roomName = (room or {}).get('roomName', '')
+    domain = ((room or {}).get('config') or {}).get('webrtc_domain') or ''
+    position = None
+    if domain:
+        domains = (config or {}).get('webrtc_domains') or {}
+        for pos, entry in enumerate(domains.values(), 1):
+            if isinstance(entry, dict) and entry.get('domain') == domain:
+                position = pos
+                break
+    sip = '{}.{}@{}'.format(position, roomName, domain) if position \
+        else '{}@{}'.format(roomName, domain)
+    return {'info': {'name': roomName, 'sip': sip},
+            'dtmf': dtmfB64 or ''}
+
 class Browsing:
     def __init__(self, width, height, config,
                  modName=None, room=None, name=None,
@@ -518,6 +541,22 @@ class Browsing:
             self.loadJS(os.path.join(os.path.dirname(os.path.normpath(__file__)),'../browsing/assets/IVR/menu.js'))
             self.driver.execute_script(menuScript)
             self.readPairingCode(self.driver)
+
+            if os.getenv("DUAL_SCREEN_LAYOUT") == "true":
+                # 2nd-screen rail: hand the meeting its identity (name +
+                # SIP address) and DTMF pad image at join; visio.js reads
+                # window.meeting.mirrorCfg. parseVidSize is only in scope
+                # when stream mode imported it above, so the size/fill
+                # part stays behind the same flag. The dict is passed
+                # directly — Selenium JSON-serializes arguments.
+                railCfg = {'rail': mirrorRailConfig(self.room, self.config,
+                                                    self.dtmfB64)}
+                if self.streamMode:
+                    w, h = parseVidSize(os.getenv("VID_SIZE_SLIDE"))
+                    railCfg['width'], railCfg['height'], railCfg['fill'] = w, h, True
+                self.driver.execute_script(
+                    "if (window.meeting) window.meeting.mirrorCfg = arguments[0];",
+                    railCfg)
 
             while self.room:
                 self.checkStreamedSlide()

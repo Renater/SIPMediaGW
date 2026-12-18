@@ -122,11 +122,16 @@ window.LevelDetector = LevelDetector;
  * mirror tab.
  *
  * Shows the CAMERA VIDEO of the participant emitting audio (unmuted) on
- * the second window, as an overlay above the chat/participants columns.
- * The action is a 3-state cycle on the overlay: off -> small (top-right)
- * -> full -> off. Video only — no audio is mirrored. The key bound to
- * the action is deployment config (menus.visio in the config template);
- * this class is key-agnostic.
+ * the second window. Without a share the render target is the mirror
+ * document's PERMANENT speaker slot (the PanelMirror rail card
+ * `#rail-speaker`, selected by options.slotSel) and the action toggles
+ * slot <-> full — the card is always on (its placeholder shows when
+ * nobody is speaking), so there is no 'off' non-share. While a share is
+ * active the render target is the floating overlay (top-right
+ * thumbnail) and the action toggles off <-> small — 'full' is skipped
+ * (it would cover the shared content). Video only — no audio is
+ * mirrored. The key bound to the action is deployment config
+ * (menus.visio in the config template); this class is key-agnostic.
  *
  * Transport: a plain cross-realm `srcObject` assignment. This class runs
  * in the MAIN tab and reaches into the mirror tab's window directly (the
@@ -199,7 +204,16 @@ class SpeakerMirror {
         // never touch the other's entries.
         this._taps = new Map();           // (track id | stream) -> { source, analyser, sink, buf, native? }
         this._room = null;                // the Room, once found (never cache null)
-        this._state = 'off';
+        // The render-target state. Non-share: 'slot' (the default — the
+        // permanent slot card is always on) | 'full'. Share: 'off' |
+        // 'small' (the floating thumbnail; 'full' is unavailable — it
+        // would cover the shared content). See cycle/setState/
+        // setShareActive for the mode sets and the edge coercions.
+        this._state = 'slot';
+        // The slot card selector in the mirror document (PanelMirror's
+        // #rail-speaker rail card). A selector, so a deployment (or a
+        // test) can point it elsewhere.
+        this._slotSel = options.slotSel || '#rail-speaker';
         // True while a screen share is active (set by the visio.js pump).
         // While sharing the 2nd screen shows the shared content, so the
         // overlay is always the thumbnail: 'full' is unavailable (it would
@@ -230,33 +244,44 @@ class SpeakerMirror {
     }
 
     /**
-     * The action cycle. Without a share: off -> small -> full -> off.
-     * While a share is active: off -> small -> off — 'full' is SKIPPED
-     * (it would cover the shared content). Skipping rather than relying on
-     * a per-tick full->small downgrade keeps the user able to UNPIN (reach
-     * 'off') during a share: a per-tick revert would push 'full' back to
+     * The action cycle. Without a share: slot -> full -> slot (the
+     * permanent slot card is the default render target). While a share
+     * is active: off -> small -> off — 'full' is SKIPPED (it would cover
+     * the shared content). Skipping rather than relying on a per-tick
+     * full->small downgrade keeps the user able to UNPIN (reach 'off')
+     * during a share: a per-tick revert would push 'full' back to
      * 'small' before the next key press, trapping the cycle on 'small'.
+     * A state not in the mode's table (a stale cross-mode state) falls
+     * back to the mode's starting state: 'off' sharing, 'slot' not.
      * Returns the new state.
      */
     cycle() {
         const table = this._shareActive
             ? { off: 'small', small: 'off' }          // full skipped
-            : { off: 'small', small: 'full', full: 'off' };
-        this._state = table[this._state] || 'off';
+            : { slot: 'full', full: 'slot' };
+        this._state = table[this._state]
+            || (this._shareActive ? 'off' : 'slot');
         this._applyState();
         return this._state;
     }
 
     /**
-     * Set the overlay state directly: 'off' | 'small' | 'full'. Any
-     * other value is a no-op (returns null). While a share is active,
-     * 'full' is treated as 'small' (full is unavailable — it would cover
-     * the shared content). Returns the new state.
+     * Set the state directly, validating against the MODE's set with
+     * coercion. Non-share: 'slot' | 'full' — 'small' and 'off' are
+     * share-only and coerce to 'slot' (the permanent default). Share:
+     * 'off' | 'small' — 'slot' coerces to 'off' and 'full' to 'small'
+     * (full is unavailable — it would cover the shared content). Any
+     * other value is a no-op (returns null). Returns the new state.
      */
     setState(state) {
-        if (state !== 'off' && state !== 'small' && state !== 'full')
-            return null;
-        if (this._shareActive && state === 'full') state = 'small';
+        if (this._shareActive) {
+            if (state === 'slot') state = 'off';
+            else if (state === 'full') state = 'small';
+            if (state !== 'off' && state !== 'small') return null;
+        } else {
+            if (state === 'small' || state === 'off') state = 'slot';
+            if (state !== 'slot' && state !== 'full') return null;
+        }
         this._state = state;
         this._applyState();
         return this._state;
@@ -264,20 +289,40 @@ class SpeakerMirror {
 
     /**
      * Flag whether a screen share is active (called by the visio.js pump
-     * each tick). Idempotent: only the transitions act. On the false->true
-     * transition, a pre-share 'full' is downgraded to 'small' — a restored
-     * 'full' would cover the shared content and re-force the main-doc
-     * speaker video (the user's ruling). While sharing, the overlay is
-     * always the thumbnail (see cycle/setState).
+     * each tick). Idempotent: only the transitions act, and each edge
+     * coerces the state into the new mode's set:
+     *   false->true: any state -> 'small' (the thumbnail is the share
+     *                default — 'full' would cover the shared content,
+     *                'slot' is the permanent non-share default with no
+     *                share counterpart).
+     *   true->false: any share state ('off', 'small') -> 'slot' — a share
+     *                end always returns to the slot (the non-share default),
+     *                including 'off' (reached by unpinning during the share —
+     *                the share cycle is off <-> small).
      */
     setShareActive(on) {
         on = !!on;
         if (on === this._shareActive) return;   // idempotent: no re-apply
         this._shareActive = on;
-        if (on && this._state === 'full') {
-            this._state = 'small';
-            this._applyState();
+        let changed = false;
+        if (on) {
+            // Any state -> 'small': the thumbnail is the share default
+            // (whatever the detection state — a live speaker renders in
+            // the thumbnail, no speaker shows its placeholder).
+            if (this._state !== 'small') {
+                this._state = 'small';
+                changed = true;
+            }
+        } else {
+            // Any share-mode state ('off' or 'small' — 'full' is not
+            // reachable while sharing) returns to the slot: a share may
+            // have been unpinned to 'off' during the run, and 'off' must
+            // not survive into non-share mode (it is not a valid
+            // non-share state, and _tick would freeze the slot card).
+            this._state = 'slot';
+            changed = true;
         }
+        if (changed) this._applyState();
     }
 
     /** Idempotent: stop the watcher, detach the overlay video, remove the overlay. */
@@ -289,6 +334,9 @@ class SpeakerMirror {
         const v = this._tab && !this._tab.closed
             ? this._tab.document.getElementById('speaker-video') : null;
         if (v) v.srcObject = null;
+        // Reset the slot card, if any (idempotent — a held reference to
+        // its video must see srcObject null and the card classless).
+        this._clearSlot();
         // Tear down the meter branches (both the per-native-track room
         // taps and the per-stream <audio> fallback taps): the taps are
         // non-invasive (the meeting audio was never routed through our
@@ -796,55 +844,149 @@ class SpeakerMirror {
         const o = this._overlay();
         if (!o) return;
         o.classList.remove('small', 'full');
-        if (this._state === 'off') {
+        if (this._state === 'slot') {
+            // The slot card is the render target: the overlay is
+            // detached (its video and name cleared) and the card is
+            // rendered — placeholder until a speaker resolves.
             this._detach();
-            this._syncForce();     // leaving 'full' clears immediately
+            this._clearSlot();
+            this._tick();          // do not wait for the next watcher tick
             return;
         }
+        if (this._state === 'off') {
+            this._detach();
+            this._clearSlot();    // 'off' renders nothing anywhere — the
+            this._syncForce();    // slot card too (leaving 'full' clears
+            return;               // immediately)
+        }
+        // 'small'/'full': the floating overlay is the render target.
+        // Forget the attachment so the tick re-attaches — the slot and
+        // the overlay are different <video> elements, so a speaker shown
+        // in the slot is not yet attached to the overlay video. The slot
+        // card goes back to its clean state (leaving it clears the slot
+        // video and its classes).
+        this._current = null;
+        this._clearSlot();
         o.classList.add(this._state);
         this._tick();              // do not wait for the next watcher tick
         this._syncForce();         // entering 'full' forces immediately
     }
 
-    /** Re-resolve the speaker and attach/detach as needed. */
+    /** Re-resolve the speaker and render into the active target. */
     _tick() {
         if (this._state === 'off' || !this._tab || this._tab.closed) return;
         if (this._detector) {
             this._detector.update(performance.now(), this._sampleLevels());
         }
         const sp = this._resolveSpeaker();
-        if (sp && !this._sameSpeaker(this._current, sp)) {
+        const switched = sp && !this._sameSpeaker(this._current, sp);
+        if (sp && switched) {
             // A switch is a plain srcObject swap (or a name-only swap):
             // the assignment is synchronous, so no deferral is possible.
             this._current = sp;
-            if (sp.nameOnly) this._attachNameOnly(sp.tile);
-            else this._attach(sp.video);
             // Rule 2: remember who we are now showing, so a later silent
             // gap sticks to this speaker's video while it still exists.
             this._lastActiveKey = this._keyOf(sp.tile);
         } else if (!sp) {
-            // No speaker (or never was one): the visible overlay must show
-            // "no active speaker" — _detach is idempotent.
+            // No speaker (or never was one): the render target must show
+            // "no active speaker" — the render below is idempotent.
             this._current = null;
-            this._detach();
         }
-        // Keep the name label in step with the speaker: read the tile
-        // name in the MAIN document, write it into the mirror document
-        // (only when changed — the tick runs every tickMs).
-        const nm = this._tab && !this._tab.closed
-            ? this._tab.document.getElementById('speaker-name') : null;
-        if (nm) {
-            const n = sp ? sp.tile.querySelector(this.nameSel) : null;
-            let name = n ? n.textContent.trim() : '';
-            // A name read from a share tile (fromShareTile) carries the
-            // live app's "<name>'s screen" label — show the clean
-            // participant name. The apostrophe may be straight (U+0027) or
-            // typographic (U+2019), so match both.
-            if (sp && sp.fromShareTile)
-                name = name.replace(/['\u2019]s screen$/i, '');
-            if (nm.textContent !== name) nm.textContent = name;
+        if (this._state === 'slot') {
+            // The slot card (the non-share default) is the render target.
+            this._renderSlot(sp);
+        } else {
+            // The floating overlay (small/full) is the render target.
+            if (sp && switched) {
+                if (sp.nameOnly) this._attachNameOnly(sp.tile);
+                else this._attach(sp.video);
+            } else if (!sp) {
+                this._detach();
+            }
+            // Keep the name label in step with the speaker: read the tile
+            // name in the MAIN document, write it into the mirror document
+            // (only when changed — the tick runs every tickMs).
+            const nm = this._tab && !this._tab.closed
+                ? this._tab.document.getElementById('speaker-name') : null;
+            if (nm) {
+                const name = this._speakerName(sp);
+                if (nm.textContent !== name) nm.textContent = name;
+            }
         }
         this._syncForce();
+    }
+
+    /** The slot card (this._slotSel) in the mirror document, null when
+     *  the tab is unusable or the card is absent (no rail). */
+    _slotCard() {
+        return this._tab && !this._tab.closed
+            ? this._tab.document.querySelector(this._slotSel) : null;
+    }
+
+    /**
+     * The slot render (the non-share default): write the resolution into
+     * the slot card — a speaker with a usable camera -> the slot video's
+     * srcObject + 'speaking' + name; a name-only speaker -> 'nameonly' +
+     * name, detached video; no speaker -> 'nospeaker', detached video
+     * (the card's static placeholder text shows). When the slot card is
+     * ABSENT from the document (no rail), nothing is rendered and nothing
+     * throws.
+     */
+    _renderSlot(sp) {
+        const card = this._slotCard();
+        if (!card) return;
+        card.classList.remove('speaking', 'nameonly', 'nospeaker');
+        const v = this._tab.document.getElementById('slot-video');
+        const nm = this._tab.document.getElementById('slot-name');
+        if (sp) {
+            if (sp.nameOnly) {
+                // The detected speaker has NO usable camera: name only —
+                // not "no active speaker" (they ARE the speaker) and not
+                // the next-loudest person's video.
+                card.classList.add('nameonly');
+                if (v) v.srcObject = null;
+            } else {
+                // Speaker with a usable camera: the slot video carries
+                // their live source (cross-realm, like the overlay).
+                card.classList.add('speaking');
+                const src = sp.video && sp.video.srcObject;
+                if (v && src && v.srcObject !== src) v.srcObject = src;
+            }
+        } else {
+            card.classList.add('nospeaker');
+            if (v) v.srcObject = null;
+        }
+        if (nm) {
+            const name = this._speakerName(sp);
+            if (nm.textContent !== name) nm.textContent = name;
+        }
+    }
+
+    /**
+     * Reset the slot card to its clean state: no mode class and a
+     * detached video. A no-op when the slot card is absent.
+     */
+    _clearSlot() {
+        const card = this._slotCard();
+        if (!card) return;
+        card.classList.remove('speaking', 'nameonly', 'nospeaker');
+        const v = this._tab.document.getElementById('slot-video');
+        if (v) v.srcObject = null;
+    }
+
+    /**
+     * The display name of a resolved speaker ('' for none): the tile
+     * name in the MAIN document, with the "<name>'s screen" suffix
+     * stripped when the name came from a share tile (the apostrophe may
+     * be straight (U+0027) or typographic (U+2019), so match both).
+     */
+    _speakerName(sp) {
+        if (!sp) return '';
+        const n = sp.tile.querySelector(this.nameSel);
+        let name = n ? n.textContent.trim() : '';
+        if (sp.fromShareTile)
+            name = name.replace(/['\u2019]s screen$/i, '');
+        return name;
     }
 
     /**
