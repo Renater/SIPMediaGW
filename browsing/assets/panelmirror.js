@@ -279,6 +279,31 @@ class PanelMirror {
             ? this._tab.document.getElementById('mirror-' + name) : null;
     }
 
+    /**
+     * The column's effective scroller: the clone itself, or — when the
+     * app's panel keeps its own inner scroll container (the list's div,
+     * sized by the app's layout) — the first descendant that actually
+     * overflows. The clone is forced to the column's height, so a panel
+     * with an inner flex scroller overflows THERE, not on the clone
+     * (measured live: clone sh==ch==702, inner .ov-y_scroll sh 1050 /
+     * ch 642 — scrolling the clone was a no-op that read as "at the
+     * bottom").
+     */
+    _scroller(name) {
+        const host = this._host(name);
+        if (!host) return null;
+        const clone = host.firstElementChild;
+        if (!clone) return null;
+        if (clone.scrollHeight > clone.clientHeight + 1) return clone;
+        for (const e of clone.querySelectorAll('*')) {
+            const of = getComputedStyle(e).overflowY;
+            if ((of === 'auto' || of === 'scroll') &&
+                e.scrollHeight > e.clientHeight + 1)
+                return e;
+        }
+        return clone;
+    }
+
     /** The mirror tab's window, null when the tab is unusable. */
     tab() {
         return this._tab && !this._tab.closed ? this._tab : null;
@@ -310,9 +335,9 @@ class PanelMirror {
      */
     participantsMore() {
         if (!this.isEnabled('participants')) return false;
-        const host = this._host('participants');
-        if (!host || !host.firstElementChild) return false;
-        return host.scrollTop + host.clientHeight < host.scrollHeight - 1;
+        const scroller = this._scroller('participants');
+        if (!scroller) return false;
+        return scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 1;
     }
 
     /**
@@ -325,13 +350,13 @@ class PanelMirror {
      */
     pageDown() {
         if (!this.isEnabled('participants')) return false;
-        const host = this._host('participants');
-        if (!host || !host.firstElementChild) return false;
-        if (host.scrollTop + host.clientHeight >= host.scrollHeight - 1) return false;
-        const next = Math.min(host.scrollTop + host.clientHeight,
-                              host.scrollHeight - host.clientHeight);
+        const scroller = this._scroller('participants');
+        if (!scroller) return false;
+        if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1) return false;
+        const next = Math.min(scroller.scrollTop + scroller.clientHeight,
+                              scroller.scrollHeight - scroller.clientHeight);
         this._participantsScroll = next;   // re-applied by _push on the fresh clone
-        host.scrollTop = next;
+        scroller.scrollTop = next;
         return true;
     }
 
@@ -350,8 +375,9 @@ class PanelMirror {
             this.setEnabled('participants', true);
             return;
         }
-        if (!host.firstElementChild) return;   // no content pushed yet
-        if (host.scrollTop + host.clientHeight >= host.scrollHeight - 1) {
+        const scroller = this._scroller('participants');
+        if (!scroller) return;   // no content pushed yet
+        if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1) {
             this.setEnabled('participants', false);   // cycle: close at the bottom
             return;
         }
@@ -517,9 +543,30 @@ class PanelMirror {
         // x:896 in the 1280px mirror window) does not strand the content.
         // The rule must target the clone directly — the clone has no
         // .lk-video-conference ancestor, so a descendant selector built
-        // from this.selector would never match.
+        // from this.selector would never match. The clone also fills the
+        // FULL column height so the panel background aligns top and bottom
+        // with the rail: height (not min-height) so the clone IS the
+        // scroll container — content taller than the clone scrolls the
+        // clone (not the column), which is what lets the sticky header
+        // below pin at the clone's top.
+        // overflow-y:auto stops the first child's top margin from
+        // collapsing through the clone (it has no top padding/border) —
+        // an escaped margin would sit above the 100% fill and make the
+        // column overflow by the margin, showing a spurious scrollbar
+        // (measured in the fixture: 19.9px h1 margin -> 20px overflow
+        // -> a 15px scrollbar).
+        // The sticky rule pins the panel's header div — the first <div>
+        // child of the clone (the visually-hidden <span> escape hint
+        // before it is a different element type) — at the top of the
+        // clone's scrollable area: z-index:1 keeps it above the scrolling
+        // content, background-color:inherit gives it the panel's
+        // background so content scrolling behind it is covered.
         const placement = this.panels
-            ? '.mirror-col > *{position:static !important;width:100% !important;}'
+            // margin:0 — the app's panel carries its absolute-positioning
+            // margins (measured live: margin-top 24px), which would strand
+            // a dark (#111) strip above the clone inside the column.
+            ? '.mirror-col > *{position:static !important;margin:0 !important;width:100% !important;height:100% !important;overflow-y:auto !important;}' +
+              '.mirror-col > * > div:first-of-type{position:sticky !important;top:0 !important;z-index:1 !important;background-color:inherit !important;}'
             : '#panel-mirror-host > *{position:static !important;}';
         // The right rail (dual mode only): the speaker slot is live —
         // SpeakerMirror renders the live speaker into its #slot-* DOM; the
@@ -553,7 +600,7 @@ class PanelMirror {
             // the window with the rail (the mirror window may be fullscreen
             // — the x11grab source — so fixed widths would leave dead space).
             ? '#panel-mirror-host{display:flex;gap:8px;padding:8px;width:100%;height:100%;background:#000;box-sizing:border-box;}' +
-              '.mirror-col{flex:1;min-width:0;height:100%;overflow-y:auto;background:#111;}' +
+              '.mirror-col{flex:1;min-width:0;height:100%;overflow-y:auto;background:#111;border-radius:8px;}' +
               '#mirror-rail{width:26%;min-width:220px;max-width:320px;display:flex;flex-direction:column;gap:8px;}' +
               rail
             : '#panel-mirror-host{width:' + panelWidth + 'px;height:100%;overflow-y:auto;}';
@@ -776,10 +823,12 @@ class PanelMirror {
             if (open.name === 'chat') this._scrollChatToBottom(host);
             if (open.name === 'participants') {
                 // re-apply the participants-cycle position (the fresh clone
-                // reset
-                // scrollTop to 0), clamped to the new content height
-                const max = host.scrollHeight - host.clientHeight;
-                host.scrollTop = Math.max(0, Math.min(this._participantsScroll, max));
+                // reset scrollTop to 0), clamped to the new content height
+                const scroller = this._scroller('participants');
+                if (scroller) {
+                    const max = scroller.scrollHeight - scroller.clientHeight;
+                    scroller.scrollTop = Math.max(0, Math.min(this._participantsScroll, max));
+                }
             }
         } else {
             const host = doc.getElementById('panel-mirror-host');
